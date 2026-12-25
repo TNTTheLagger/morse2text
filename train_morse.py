@@ -4,7 +4,9 @@ import argparse
 import logging
 import math
 import os
+import queue
 import sys
+import threading
 import time
 import wave
 from dataclasses import asdict, dataclass
@@ -79,7 +81,7 @@ def format_inline_text(text: str) -> str:
 
 
 # ===========================================================================
-# 1. Vocabulary, Text Generators & Streaming CTC Decoding
+# 1. Vocabulary, Text Generators, Alignment & Streaming CTC Decoding
 # ===========================================================================
 BLANK_ID = 0
 ALL_MORSE_CHARS: List[str] = sorted(MORSE_CODE.keys())
@@ -134,11 +136,7 @@ def generate_mixed_text(rng: np.random.Generator, target_chars: int) -> str:
 def generate_arbitrary_random_text(rng: np.random.Generator, target_chars: int) -> str:
     """
     Zero-prior arbitrary random Morse generator (Phase 5).
-    Eliminates all English/ham-radio language bias by training across:
-      - Uniform random groups over all 45 Morse symbols (including 1-char bursts)
-      - Repeat-stress sequences (e.g. 'EE', '55', '//') to sharpen CTC blank timing
-      - Numeric & punctuation-heavy telemetry/code groups
-      - Unbroken space-free cipher/ID streams (with occasional explicit '\\n' pauses)
+    Eliminates all English/ham-radio language bias across all 45 Morse symbols.
     """
     target_chars = max(1, int(target_chars))
     if target_chars == 1:
@@ -153,7 +151,6 @@ def generate_arbitrary_random_text(rng: np.random.Generator, target_chars: int) 
 
     if pattern == "unbroken_stream":
         chars = rng.choice(ALL_MORSE_CHARS, size=target_chars).tolist()
-        # Occasionally insert a mid-stream explicit long pause ('\n')
         if target_chars >= 6 and rng.random() < 0.30:
             split_at = int(rng.integers(2, target_chars - 2))
             return "".join(chars[:split_at]) + "\n" + "".join(chars[split_at:])
@@ -174,14 +171,12 @@ def generate_arbitrary_random_text(rng: np.random.Generator, target_chars: int) 
                 out.append(prev_ch)
                 chars_since_space = 1
             else:
-                # 25% chance to deliberately repeat the previous symbol
                 ch = prev_ch if rng.random() < 0.25 else str(rng.choice(ALL_MORSE_CHARS))
                 out.append(ch)
                 prev_ch = ch
                 chars_since_space += 1
         return "".join(out).strip()
 
-    # "uniform_groups" or "numeric_punct"
     pool = ALL_MORSE_CHARS if pattern == "uniform_groups" else (DIGITS * 3 + PUNCT * 2 + LETTERS)
     parts: List[str] = []
     cur_len = 0
@@ -236,10 +231,6 @@ class StreamingCTCDecoder:
         self.emitted.clear()
 
     def decode_chunk(self, logits_chunk: torch.Tensor) -> str:
-        """
-        logits_chunk: (1, T_tok, V) or (T_tok, V)
-        Returns ONLY the newly decoded characters produced by this chunk.
-        """
         if logits_chunk.ndim == 3:
             logits_chunk = logits_chunk[0]
         ids = logits_chunk.argmax(dim=-1).tolist()
@@ -271,13 +262,60 @@ def compute_cer(reference: str, hypothesis: str) -> float:
             cost = 0 if r_ch == h_ch else 1
             curr_row.append(
                 min(
-                    prev_row[j] + 1,      # deletion
-                    curr_row[j - 1] + 1,  # insertion
+                    prev_row[j] + 1,
+                    curr_row[j - 1] + 1,
                     prev_row[j - 1] + cost,
                 )
             )
         prev_row = curr_row
     return prev_row[-1] / len(ref)
+
+
+def align_strings(reference: str, hypothesis: str) -> List[Tuple[str, str, str]]:
+    """
+    Optimal Levenshtein character alignment between reference and hypothesis.
+    Returns a list of (op, ref_char, hyp_char) where op in {'eq', 'sub', 'ins', 'del'}.
+    """
+    ref = reference.strip()
+    hyp = hypothesis.strip()
+    m, n = len(ref), len(hyp)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m + 1):
+        dp[i][0] = i
+    for j in range(n + 1):
+        dp[0][j] = j
+
+    for i in range(1, m + 1):
+        r_ch = ref[i - 1]
+        row = dp[i]
+        prev = dp[i - 1]
+        for j in range(1, n + 1):
+            cost = 0 if r_ch == hyp[j - 1] else 1
+            a = prev[j] + 1
+            b = row[j - 1] + 1
+            c = prev[j - 1] + cost
+            row[j] = a if a <= b and a <= c else (b if b <= c else c)
+
+    ops: List[Tuple[str, str, str]] = []
+    i, j = m, n
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and ref[i - 1] == hyp[j - 1] and dp[i][j] == dp[i - 1][j - 1]:
+            ops.append(("eq", ref[i - 1], hyp[j - 1]))
+            i -= 1
+            j -= 1
+        elif i > 0 and j > 0 and dp[i][j] == dp[i - 1][j - 1] + 1:
+            ops.append(("sub", ref[i - 1], hyp[j - 1]))
+            i -= 1
+            j -= 1
+        elif j > 0 and dp[i][j] == dp[i][j - 1] + 1:
+            ops.append(("ins", "", hyp[j - 1]))
+            j -= 1
+        else:
+            ops.append(("del", ref[i - 1], ""))
+            i -= 1
+
+    ops.reverse()
+    return ops
 
 
 # ===========================================================================
@@ -301,13 +339,6 @@ class FrontendConfig:
 
 
 class CausalSpectrogramFrontend(nn.Module):
-    """
-    Converts 1D (T,) or batched 2D (B, T) float32 audio into normalized log-magnitude
-    spectrograms using `center=False` and per-frame frequency noise-floor normalization.
-    Offline batched GPU training and chunk-by-chunk WAV streaming produce mathematically
-    identical frames.
-    """
-
     def __init__(self, cfg: FrontendConfig):
         super().__init__()
         self.cfg = cfg
@@ -339,14 +370,13 @@ class CausalSpectrogramFrontend(nn.Module):
         norm = (log_mag - med) / std
 
         if is_1d:
-            return norm.unsqueeze(0)  # (1, n_freq, T_frames)
-        return norm.unsqueeze(1)      # (B, 1, n_freq, T_frames)
+            return norm.unsqueeze(0)
+        return norm.unsqueeze(1)
 
     @torch.no_grad()
     def forward_batch(
         self, audio_batch: torch.Tensor, lengths: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Batched GPU front-end for variable-length waveforms."""
         specs = self.forward(audio_batch)
 
         mel_lens = torch.where(
@@ -694,7 +724,7 @@ class CurriculumStage:
     p_dead_air: float = 0.0
     empty_duration_sec: Tuple[float, float] = (1.5, 4.0)
     target_sec_range: Tuple[float, float] = (3.0, 7.5)
-    text_mode: str = "mixed"  # "mixed" (ham + callsigns + random) or "pure_random" (zero language prior)
+    text_mode: str = "mixed"
 
 
 CURRICULUM_STAGES: List[CurriculumStage] = [
@@ -780,19 +810,19 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
 ]
 
 
-def get_stage_for_epoch(epoch: int, total_epochs: int, use_curriculum: bool) -> CurriculumStage:
+def get_stage_for_epoch(epoch: int, total_epochs: int, use_curriculum: bool) -> Tuple[int, CurriculumStage]:
     if not use_curriculum:
-        return CURRICULUM_STAGES[-1]
+        return 5, CURRICULUM_STAGES[-1]
     frac = (epoch - 1) / max(1, total_epochs)
     if frac < 0.15:
-        return CURRICULUM_STAGES[0]
+        return 1, CURRICULUM_STAGES[0]
     if frac < 0.35:
-        return CURRICULUM_STAGES[1]
+        return 2, CURRICULUM_STAGES[1]
     if frac < 0.55:
-        return CURRICULUM_STAGES[2]
+        return 3, CURRICULUM_STAGES[2]
     if frac < 0.75:
-        return CURRICULUM_STAGES[3]
-    return CURRICULUM_STAGES[4]
+        return 4, CURRICULUM_STAGES[3]
+    return 5, CURRICULUM_STAGES[4]
 
 
 @torch.no_grad()
@@ -804,10 +834,6 @@ def generate_gpu_batch(
     device: torch.device,
     return_meta: bool = False,
 ) -> Dict[str, Any]:
-    """
-    Synthesizes a complete training/validation batch directly on `device` (CUDA)
-    using `generate_morse_batch` + batched STFT, with zero DataLoader overhead.
-    """
     wpms = rng.uniform(stage.wpm_range[0], stage.wpm_range[1], size=batch_size).tolist()
     pitches = rng.uniform(stage.pitch_range[0], stage.pitch_range[1], size=batch_size).tolist()
     noise_types = rng.choice(stage.noise_types, size=batch_size).tolist()
@@ -823,7 +849,7 @@ def generate_gpu_batch(
     texts: List[str] = []
     for i in range(batch_size):
         if stage.p_dead_air > 0.0 and rng.random() < stage.p_dead_air:
-            texts.append("")  # pure dead-air / static clip
+            texts.append("")
         else:
             target_sec = float(rng.uniform(*stage.target_sec_range))
             est_chars = int(np.clip(round((wpms[i] * 5.0 / 60.0) * target_sec), min_chars, 28))
@@ -875,13 +901,8 @@ def compute_ctc_and_dead_air_loss(
     tgt_lens: torch.Tensor,
     ctc_loss_fn: nn.CTCLoss,
 ) -> torch.Tensor:
-    """
-    Computes exact CTC loss for active Morse clips and masked <blank> negative
-    log-likelihood for pure dead-air clips (target_length == 0).
-    Avoids cuDNN CTCLoss crashes or silent zero_infinity drops on empty targets.
-    """
     B = logits.size(0)
-    log_probs = logits.float().log_softmax(dim=-1)  # (B, T, V)
+    log_probs = logits.float().log_softmax(dim=-1)
 
     non_empty = tgt_lens > 0
     n_non_empty = int(non_empty.sum().item())
@@ -903,7 +924,7 @@ def compute_ctc_and_dead_air_loss(
 
     if n_empty > 0:
         empty = ~non_empty
-        blank_lp = log_probs[empty, :, BLANK_ID]  # (K, T)
+        blank_lp = log_probs[empty, :, BLANK_ID]
         t_idx = torch.arange(log_probs.size(1), device=logits.device).unsqueeze(0)
         valid_mask = (t_idx < tok_lens[empty].unsqueeze(1)).float()
         dead_loss = (-(blank_lp * valid_mask).sum(dim=1) / tok_lens[empty].clamp(min=1).float()).mean()
@@ -918,10 +939,6 @@ def build_fixed_validation_set(
     device: torch.device,
     seed: int = 2026,
 ) -> List[Dict[str, Any]]:
-    """
-    Creates a fixed, reproducible validation suite split evenly across all 5
-    curriculum buckets: Easy / Med / Hard / Dead Air & Pauses / Arbitrary Random.
-    """
     rng = np.random.default_rng(seed)
     buckets = [
         ("easy", CURRICULUM_STAGES[0]),
@@ -939,19 +956,11 @@ def build_fixed_validation_set(
         val_stage = stage
         if bucket_name == "dead":
             val_stage = CurriculumStage(
-                **{
-                    **asdict(stage),
-                    "p_dead_air": 0.25,
-                    "long_pause_prob": 0.35,
-                }
+                **{**asdict(stage), "p_dead_air": 0.25, "long_pause_prob": 0.35}
             )
         elif bucket_name == "rand":
             val_stage = CurriculumStage(
-                **{
-                    **asdict(stage),
-                    "p_dead_air": 0.15,
-                    "long_pause_prob": 0.30,
-                }
+                **{**asdict(stage), "p_dead_air": 0.15, "long_pause_prob": 0.30}
             )
 
         batch = generate_gpu_batch(
@@ -983,7 +992,6 @@ def build_fixed_validation_set(
 
 
 def collate_val_items(items: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Pads a slice of pre-built CPU validation items into one batch."""
     max_mel = max(item["spec"].size(-1) for item in items)
     if max_mel < 2:
         max_mel = 2
@@ -1013,7 +1021,718 @@ def collate_val_items(items: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 # ===========================================================================
-# 8. Training & Validation Loop
+# 8. Live Training Dashboard GUI (Built-in Tkinter — Zero Extra Dependencies)
+# ===========================================================================
+class LineChartCanvas:
+    """Lightweight, high-FPS dark-mode line chart rendered directly on a Tk Canvas."""
+
+    def __init__(
+        self,
+        parent: Any,
+        title: str,
+        y_label: str,
+        y_fmt: str = "{:.2f}",
+        y_bounds: Optional[Tuple[float, float]] = None,
+        colors: Optional[Dict[str, str]] = None,
+    ) -> None:
+        import tkinter as tk
+
+        self.tk = tk
+        self.title = title
+        self.y_label = y_label
+        self.y_fmt = y_fmt
+        self.y_bounds = y_bounds
+        self.colors = colors or {}
+        self.series: Dict[str, Dict[str, Any]] = {}
+        self.vlines: List[Tuple[float, str]] = []
+
+        self.canvas = tk.Canvas(
+            parent,
+            bg="#111622",
+            highlightthickness=1,
+            highlightbackground="#242e42",
+            bd=0,
+        )
+        self.canvas.bind("<Configure>", lambda _e: self.redraw())
+
+    def add_series(
+        self,
+        key: str,
+        label: str,
+        color: str,
+        width: float = 2.0,
+        dots: bool = False,
+    ) -> None:
+        self.series[key] = {
+            "label": label,
+            "color": color,
+            "width": width,
+            "dots": dots,
+            "x": [],
+            "y": [],
+        }
+
+    def append(self, key: str, x: float, y: float) -> None:
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return
+        s = self.series[key]
+        s["x"].append(float(x))
+        s["y"].append(float(y))
+
+    def add_vline(self, x: float, label: str) -> None:
+        if not any(abs(vx - x) < 1e-6 for vx, _ in self.vlines):
+            self.vlines.append((float(x), label))
+
+    def redraw(self) -> None:
+        c = self.canvas
+        c.delete("all")
+        w = max(1, c.winfo_width())
+        h = max(1, c.winfo_height())
+        if w < 80 or h < 80:
+            return
+
+        pad_l, pad_r, pad_t, pad_b = 58, 18, 36, 30
+        pw = max(10, w - pad_l - pad_r)
+        ph = max(10, h - pad_t - pad_b)
+
+        # Title
+        c.create_text(
+            pad_l, 14, text=self.title, fill="#e2e8f0",
+            font=("Segoe UI", 10, "bold"), anchor="w",
+        )
+
+        # Legend (top right)
+        lx = w - pad_r
+        for s in reversed(list(self.series.values())):
+            lbl = s["label"]
+            tid = c.create_text(lx, 14, text=lbl, fill="#cbd5e1", font=("Segoe UI", 8), anchor="e")
+            bbox = c.bbox(tid)
+            if bbox:
+                lx = bbox[0] - 6
+            c.create_line(lx - 14, 14, lx, 14, fill=s["color"], width=max(2.0, s["width"]))
+            lx -= 24
+
+        # Plot frame
+        c.create_rectangle(pad_l, pad_t, pad_l + pw, pad_t + ph, outline="#242e42", fill="#0d111b")
+
+        all_x = [x for s in self.series.values() for x in s["x"]]
+        all_y = [y for s in self.series.values() for y in s["y"]]
+
+        if not all_x:
+            c.create_text(
+                pad_l + pw / 2, pad_t + ph / 2,
+                text="Waiting for training metrics...",
+                fill="#64748b", font=("Segoe UI", 9, "italic"),
+            )
+            return
+
+        x_min = min(all_x)
+        x_max = max(all_x)
+        if x_max <= x_min:
+            x_min = max(0.0, x_min - 1.0)
+            x_max = x_min + 2.0
+
+        if self.y_bounds is not None:
+            y_min, y_max = self.y_bounds
+            data_hi = max(all_y)
+            if data_hi > y_max:
+                y_max = data_hi * 1.05
+        else:
+            y_min = min(0.0, min(all_y))
+            y_max = max(all_y)
+            span = max(1e-4, y_max - y_min)
+            y_max += span * 0.08
+            if y_min < 0.0:
+                y_min -= span * 0.05
+
+        def to_px(xv: float, yv: float) -> Tuple[float, float]:
+            px = pad_l + ((xv - x_min) / (x_max - x_min)) * pw
+            py = pad_t + ph - ((yv - y_min) / max(1e-9, y_max - y_min)) * ph
+            return px, max(pad_t, min(pad_t + ph, py))
+
+        # Horizontal grid & Y ticks
+        n_yticks = 4
+        for i in range(n_yticks + 1):
+            frac = i / n_yticks
+            yv = y_min + frac * (y_max - y_min)
+            py = pad_t + ph - frac * ph
+            c.create_line(pad_l, py, pad_l + pw, py, fill="#1b2333", dash=(2, 4))
+            c.create_text(
+                pad_l - 8, py, text=self.y_fmt.format(yv),
+                fill="#94a3b8", font=("Consolas", 8), anchor="e",
+            )
+
+        # Vertical grid & X ticks
+        n_xticks = 5
+        for i in range(n_xticks + 1):
+            frac = i / n_xticks
+            xv = x_min + frac * (x_max - x_min)
+            px = pad_l + frac * pw
+            c.create_line(px, pad_t, px, pad_t + ph, fill="#1b2333", dash=(2, 4))
+            lbl = f"{int(round(xv))}"
+            c.create_text(px, pad_t + ph + 14, text=lbl, fill="#94a3b8", font=("Consolas", 8))
+
+        # Curriculum phase markers
+        for vx, vlabel in self.vlines:
+            if x_min <= vx <= x_max:
+                px, _ = to_px(vx, y_min)
+                c.create_line(px, pad_t, px, pad_t + ph, fill="#475569", dash=(4, 4))
+                c.create_text(
+                    px + 3, pad_t + 8, text=vlabel, fill="#94a3b8",
+                    font=("Segoe UI", 7, "bold"), anchor="w",
+                )
+
+        # Data series
+        for s in self.series.values():
+            xs, ys = s["x"], s["y"]
+            if not xs:
+                continue
+            # Decimate very dense curves so canvas stays fast
+            step = max(1, len(xs) // 450)
+            pts: List[float] = []
+            for idx in range(0, len(xs), step):
+                px, py = to_px(xs[idx], ys[idx])
+                pts.extend((px, py))
+            if (len(xs) - 1) % step != 0:
+                px, py = to_px(xs[-1], ys[-1])
+                pts.extend((px, py))
+
+            if len(pts) >= 4:
+                c.create_line(*pts, fill=s["color"], width=s["width"], smooth=False)
+
+            if s["dots"] or len(pts) == 2:
+                r = 3.0
+                for idx in range(0, len(pts), 2):
+                    px, py = pts[idx], pts[idx + 1]
+                    c.create_oval(
+                        px - r, py - r, px + r, py + r,
+                        fill=s["color"], outline="#0d111b", width=1,
+                    )
+
+
+class MorseTrainingGUI:
+    """Live dark-mode training monitor with charts and colorized validation diff list."""
+
+    BG = "#0b0f19"
+    PANEL = "#111622"
+    CARD = "#161d2d"
+    BORDER = "#242e42"
+    TEXT = "#e2e8f0"
+    MUTED = "#94a3b8"
+    GREEN = "#4ade80"
+    RED = "#f87171"
+    AMBER = "#fbbf24"
+    CYAN = "#38bdf8"
+    PURPLE = "#c084fc"
+    PINK = "#f472b6"
+
+    def __init__(
+        self,
+        event_queue: "queue.Queue[Dict[str, Any]]",
+        stop_event: threading.Event,
+    ) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.tk = tk
+        self.ttk = ttk
+        self.event_queue = event_queue
+        self.stop_event = stop_event
+
+        # Enable crisp HiDPI scaling on Windows
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except Exception:
+                pass
+
+        self.root = tk.Tk()
+        self.root.title("Morse2Text — Live Training & Validation Monitor")
+        self.root.geometry("1440x880")
+        self.root.minsize(1080, 680)
+        self.root.configure(bg=self.BG)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._style = ttk.Style()
+        try:
+            self._style.theme_use("clam")
+        except Exception:
+            pass
+        self._style.configure(
+            "Dark.Horizontal.TProgressbar",
+            troughcolor="#1e293b",
+            background=self.CYAN,
+            bordercolor=self.BORDER,
+            lightcolor=self.CYAN,
+            darkcolor=self.CYAN,
+            thickness=8,
+        )
+        self._style.configure(
+            "Dark.Vertical.TScrollbar",
+            background="#243047",
+            troughcolor="#0d111b",
+            bordercolor="#0d111b",
+            arrowcolor="#94a3b8",
+        )
+
+        self.total_epochs = 1
+        self.total_steps = 1
+        self.latest_val_results: List[Dict[str, Any]] = []
+        self.latest_val_epoch: int = 0
+        self.active_bucket = tk.StringVar(value="all")
+        self.errors_only = tk.BooleanVar(value=False)
+        self.bucket_buttons: Dict[str, tk.Button] = {}
+        self.kpi_vars: Dict[str, tk.StringVar] = {}
+        self._training_finished = False
+
+        self._build_layout()
+        self.root.after(50, self._poll_events)
+
+    def _build_layout(self) -> None:
+        tk = self.tk
+        ttk = self.ttk
+
+        # --- Top Header ---
+        header = tk.Frame(self.root, bg=self.PANEL, highlightthickness=1, highlightbackground=self.BORDER)
+        header.pack(fill="x", padx=12, pady=(10, 6))
+
+        left_h = tk.Frame(header, bg=self.PANEL)
+        left_h.pack(side="left", padx=14, pady=10)
+
+        tk.Label(
+            left_h, text="MORSE2TEXT LIVE TRAINER",
+            bg=self.PANEL, fg=self.TEXT, font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w")
+
+        self.subtitle_var = tk.StringVar(value="Initializing GPU pipeline...")
+        tk.Label(
+            left_h, textvariable=self.subtitle_var,
+            bg=self.PANEL, fg=self.MUTED, font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
+
+        right_h = tk.Frame(header, bg=self.PANEL)
+        right_h.pack(side="right", padx=14, pady=10)
+
+        self.phase_badge = tk.Label(
+            right_h, text="PHASE —", bg="#1e293b", fg=self.CYAN,
+            font=("Segoe UI", 9, "bold"), padx=10, pady=4,
+        )
+        self.phase_badge.pack(side="left", padx=(0, 8))
+
+        self.status_badge = tk.Label(
+            right_h, text="STARTING", bg="#1e293b", fg=self.AMBER,
+            font=("Segoe UI", 9, "bold"), padx=10, pady=4,
+        )
+        self.status_badge.pack(side="left", padx=(0, 10))
+
+        self.stop_btn = tk.Button(
+            right_h, text="Stop Training", command=self._request_stop,
+            bg="#7f1d1d", fg="#fecaca", activebackground="#991b1b", activeforeground="#ffffff",
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4, cursor="hand2",
+        )
+        self.stop_btn.pack(side="left")
+
+        # --- KPI Row ---
+        kpi_row = tk.Frame(self.root, bg=self.BG)
+        kpi_row.pack(fill="x", padx=12, pady=(0, 6))
+
+        kpi_specs = [
+            ("epoch", "EPOCH", "— / —", self.TEXT),
+            ("train_loss", "TRAIN LOSS", "—", self.CYAN),
+            ("val_loss", "VAL LOSS", "—", self.AMBER),
+            ("best_cer", "BEST VAL CER", "—", self.GREEN),
+            ("audio_rate", "THROUGHPUT", "— audio s/s", self.PURPLE),
+            ("eta", "ETA / LR", "—", self.TEXT),
+        ]
+        for col, (key, title, default, color) in enumerate(kpi_specs):
+            kpi_row.columnconfigure(col, weight=1)
+            card = tk.Frame(kpi_row, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER)
+            card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 6, 0))
+            tk.Label(card, text=title, bg=self.CARD, fg=self.MUTED, font=("Segoe UI", 8, "bold")).pack(
+                anchor="w", padx=10, pady=(7, 0)
+            )
+            var = tk.StringVar(value=default)
+            self.kpi_vars[key] = var
+            tk.Label(card, textvariable=var, bg=self.CARD, fg=color, font=("Consolas", 13, "bold")).pack(
+                anchor="w", padx=10, pady=(2, 7)
+            )
+
+        # Global progress bar
+        prog_wrap = tk.Frame(self.root, bg=self.BG)
+        prog_wrap.pack(fill="x", padx=12, pady=(0, 6))
+        self.progress = ttk.Progressbar(
+            prog_wrap, style="Dark.Horizontal.TProgressbar", mode="determinate", maximum=100.0
+        )
+        self.progress.pack(fill="x")
+
+        # --- Main Content Split (Left: Graphs | Right: Validation Diff List) ---
+        main = tk.Frame(self.root, bg=self.BG)
+        main.pack(fill="both", expand=True, padx=12, pady=(0, 6))
+        main.columnconfigure(0, weight=52)
+        main.columnconfigure(1, weight=48)
+        main.rowconfigure(0, weight=1)
+
+        # Left column: 2 stacked live charts
+        charts_col = tk.Frame(main, bg=self.BG)
+        charts_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        charts_col.rowconfigure(0, weight=1)
+        charts_col.rowconfigure(1, weight=1)
+        charts_col.columnconfigure(0, weight=1)
+
+        self.loss_chart = LineChartCanvas(
+            charts_col, title="Loss Curve (Steps)", y_label="Loss", y_fmt="{:.2f}"
+        )
+        self.loss_chart.add_series("train", "Train Loss", self.CYAN, width=1.8)
+        self.loss_chart.add_series("val", "Val Loss", self.AMBER, width=2.2, dots=True)
+        self.loss_chart.canvas.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
+
+        self.cer_chart = LineChartCanvas(
+            charts_col, title="Validation CER % (Epochs)", y_label="CER %",
+            y_fmt="{:.0f}%", y_bounds=(0.0, 100.0),
+        )
+        self.cer_chart.add_series("overall", "Overall", "#f8fafc", width=2.6, dots=True)
+        self.cer_chart.add_series("easy", "Easy", self.GREEN, width=1.5)
+        self.cer_chart.add_series("med", "Med", self.CYAN, width=1.5)
+        self.cer_chart.add_series("hard", "Hard", self.AMBER, width=1.5)
+        self.cer_chart.add_series("dead", "Dead", self.PURPLE, width=1.5)
+        self.cer_chart.add_series("rand", "Rand", self.PINK, width=1.5)
+        self.cer_chart.canvas.grid(row=1, column=0, sticky="nsew")
+
+        # Right column: Live Validation Inspector
+        val_panel = tk.Frame(main, bg=self.PANEL, highlightthickness=1, highlightbackground=self.BORDER)
+        val_panel.grid(row=0, column=1, sticky="nsew")
+        val_panel.rowconfigure(2, weight=1)
+        val_panel.columnconfigure(0, weight=1)
+
+        # Validation header
+        vh = tk.Frame(val_panel, bg=self.PANEL)
+        vh.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 6))
+        self.val_title_var = tk.StringVar(value="LIVE VALIDATION — Waiting for Epoch 1")
+        tk.Label(
+            vh, textvariable=self.val_title_var,
+            bg=self.PANEL, fg=self.TEXT, font=("Segoe UI", 10, "bold"),
+        ).pack(side="left")
+
+        self.val_exact_var = tk.StringVar(value="")
+        tk.Label(
+            vh, textvariable=self.val_exact_var,
+            bg=self.PANEL, fg=self.GREEN, font=("Consolas", 9, "bold"),
+        ).pack(side="right")
+
+        # Filter bar
+        fbar = tk.Frame(val_panel, bg=self.PANEL)
+        fbar.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+
+        for b_key, b_lbl in [
+            ("all", "All"), ("easy", "Easy"), ("med", "Med"),
+            ("hard", "Hard"), ("dead", "Dead"), ("rand", "Rand"),
+        ]:
+            btn = tk.Button(
+                fbar, text=b_lbl, command=lambda k=b_key: self._set_bucket_filter(k),
+                bg="#1e293b", fg=self.MUTED, activebackground="#334155", activeforeground=self.TEXT,
+                relief="flat", font=("Segoe UI", 8, "bold"), padx=8, pady=3, cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, 4))
+            self.bucket_buttons[b_key] = btn
+
+        err_chk = tk.Checkbutton(
+            fbar, text="Errors Only", variable=self.errors_only, command=self._render_validation_list,
+            bg=self.PANEL, fg=self.TEXT, selectcolor="#1e293b",
+            activebackground=self.PANEL, activeforeground=self.TEXT,
+            font=("Segoe UI", 8), cursor="hand2",
+        )
+        err_chk.pack(side="right")
+
+        # Legend hint
+        tk.Label(
+            fbar, text="● Right", bg=self.PANEL, fg=self.GREEN, font=("Segoe UI", 8, "bold")
+        ).pack(side="right", padx=(0, 6))
+        tk.Label(
+            fbar, text="● Wrong", bg=self.PANEL, fg=self.RED, font=("Segoe UI", 8, "bold")
+        ).pack(side="right", padx=(0, 6))
+
+        self._refresh_filter_buttons()
+
+        # Scrollable colorized validation text widget
+        text_wrap = tk.Frame(val_panel, bg="#0d111b")
+        text_wrap.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        text_wrap.rowconfigure(0, weight=1)
+        text_wrap.columnconfigure(0, weight=1)
+
+        self.val_text = tk.Text(
+            text_wrap,
+            bg="#0d111b",
+            fg=self.TEXT,
+            insertbackground=self.TEXT,
+            relief="flat",
+            wrap="word",
+            font=("Consolas", 10),
+            padx=10,
+            pady=8,
+            state="disabled",
+            cursor="arrow",
+        )
+        vscroll = ttk.Scrollbar(
+            text_wrap, orient="vertical", command=self.val_text.yview, style="Dark.Vertical.TScrollbar"
+        )
+        self.val_text.configure(yscrollcommand=vscroll.set)
+        self.val_text.grid(row=0, column=0, sticky="nsew")
+        vscroll.grid(row=0, column=1, sticky="ns")
+
+        # Color tags for validation diff list
+        self.val_text.tag_config("meta", foreground="#64748b", font=("Consolas", 8))
+        self.val_text.tag_config("label", foreground="#94a3b8", font=("Consolas", 9, "bold"))
+        self.val_text.tag_config("sep", foreground="#1e293b")
+        self.val_text.tag_config("b_easy", foreground="#4ade80", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("b_med", foreground="#38bdf8", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("b_hard", foreground="#fbbf24", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("b_dead", foreground="#c084fc", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("b_rand", foreground="#f472b6", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("cer_good", foreground="#4ade80", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("cer_mid", foreground="#fbbf24", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("cer_bad", foreground="#f87171", font=("Consolas", 8, "bold"))
+
+        # Input (ground truth) tags
+        self.val_text.tag_config("ref_ok", foreground="#cbd5e1", font=("Consolas", 10))
+        self.val_text.tag_config("ref_sub", foreground="#fcd34d", font=("Consolas", 10))
+        self.val_text.tag_config("ref_del", foreground="#fca5a5", background="#3b1822", font=("Consolas", 10))
+        self.val_text.tag_config("dead_tag", foreground="#94a3b8", font=("Consolas", 9, "italic"))
+
+        # Output (model prediction) tags: GREEN = right, RED = wrong
+        self.val_text.tag_config("out_ok", foreground="#4ade80", font=("Consolas", 10, "bold"))
+        self.val_text.tag_config(
+            "out_err", foreground="#ff6b6b", background="#45141c", font=("Consolas", 10, "bold")
+        )
+
+        # --- Bottom Status Bar ---
+        footer = tk.Frame(self.root, bg=self.PANEL, highlightthickness=1, highlightbackground=self.BORDER)
+        footer.pack(fill="x", padx=12, pady=(0, 10))
+        self.footer_var = tk.StringVar(value="Ready.")
+        tk.Label(
+            footer, textvariable=self.footer_var, bg=self.PANEL, fg=self.MUTED,
+            font=("Consolas", 8), anchor="w",
+        ).pack(fill="x", padx=10, pady=5)
+
+    def _set_bucket_filter(self, bucket: str) -> None:
+        self.active_bucket.set(bucket)
+        self._refresh_filter_buttons()
+        self._render_validation_list()
+
+    def _refresh_filter_buttons(self) -> None:
+        cur = self.active_bucket.get()
+        for k, btn in self.bucket_buttons.items():
+            if k == cur:
+                btn.configure(bg=self.CYAN, fg="#0b0f19")
+            else:
+                btn.configure(bg="#1e293b", fg=self.MUTED)
+
+    def _request_stop(self) -> None:
+        if self._training_finished:
+            self.root.destroy()
+            return
+        self.stop_event.set()
+        self.status_badge.configure(text="STOPPING...", fg=self.RED)
+        self.stop_btn.configure(state="disabled", text="Stopping...")
+        self.footer_var.set("Stop requested — finishing current step and saving checkpoint...")
+
+    def _on_close(self) -> None:
+        self.stop_event.set()
+        self.root.destroy()
+
+    @staticmethod
+    def _vis_char(ch: str) -> str:
+        if ch == "\n":
+            return "↵"
+        return ch
+
+    def _render_validation_list(self) -> None:
+        w = self.val_text
+        w.configure(state="normal")
+        w.delete("1.0", "end")
+
+        if not self.latest_val_results:
+            w.insert("end", "Validation results will appear here after Epoch 1 completes...\n", "meta")
+            w.configure(state="disabled")
+            return
+
+        filt = self.active_bucket.get()
+        err_only = self.errors_only.get()
+        shown = 0
+        exact_total = sum(1 for item in self.latest_val_results if item["cer"] == 0.0)
+        self.val_exact_var.set(f"{exact_total}/{len(self.latest_val_results)} exact")
+
+        for idx, item in enumerate(self.latest_val_results, start=1):
+            bucket = item["bucket"]
+            cer = item["cer"]
+            if filt != "all" and bucket != filt:
+                continue
+            if err_only and cer == 0.0:
+                continue
+
+            shown += 1
+            m = item["meta"]
+            snr_str = "clean" if m["snr_db"] is None else f"{m['snr_db']:+.1f}dB"
+            lp_str = f" | {m['num_long_pauses']}p" if m.get("num_long_pauses", 0) > 0 else ""
+            cer_tag = "cer_good" if cer == 0.0 else ("cer_mid" if cer <= 0.15 else "cer_bad")
+
+            # Header line
+            w.insert("end", f"#{idx:02d} ", "meta")
+            w.insert("end", f"[{bucket.upper():<4}] ", f"b_{bucket}")
+            w.insert(
+                "end",
+                f"{m['wpm_target']:4.1f} WPM │ {m['pitch_hz']:6.1f} Hz │ "
+                f"{m['noise_type']:<7} ({snr_str}{lp_str}) │ ",
+                "meta",
+            )
+            w.insert("end", f"CER {cer:5.1%}\n", cer_tag)
+
+            ref = item["ref"].strip()
+            pred = item["pred"].strip()
+
+            # Input (Target) line
+            w.insert("end", " INP: ", "label")
+            if not ref:
+                w.insert("end", "<dead air / silence>", "dead_tag")
+                ops: List[Tuple[str, str, str]] = [("ins", "", ch) for ch in pred]
+            else:
+                ops = align_strings(ref, pred)
+                for op, r_ch, _ in ops:
+                    if op == "eq":
+                        w.insert("end", self._vis_char(r_ch), "ref_ok")
+                    elif op == "sub":
+                        w.insert("end", self._vis_char(r_ch), "ref_sub")
+                    elif op == "del":
+                        w.insert("end", self._vis_char(r_ch), "ref_del")
+            w.insert("end", "\n")
+
+            # Output (Predicted) line — Green for right, Red for wrong
+            w.insert("end", " OUT: ", "label")
+            if not ref and not pred:
+                w.insert("end", "<silence ✓>", "out_ok")
+            elif not pred:
+                w.insert("end", "<empty / missed>", "out_err")
+            else:
+                for op, _, h_ch in ops:
+                    if op == "eq":
+                        w.insert("end", self._vis_char(h_ch), "out_ok")
+                    elif op in ("sub", "ins"):
+                        vis = "␣" if h_ch == " " else self._vis_char(h_ch)
+                        w.insert("end", vis, "out_err")
+            w.insert("end", "\n")
+            w.insert("end", "─" * 64 + "\n", "sep")
+
+        if shown == 0:
+            w.insert("end", "No validation samples match the current filter (all exact!).\n", "cer_good")
+
+        w.configure(state="disabled")
+
+    def _poll_events(self) -> None:
+        needs_chart_redraw = False
+        try:
+            while True:
+                ev = self.event_queue.get_nowait()
+                etype = ev.get("type")
+
+                if etype == "init":
+                    self.total_epochs = ev["epochs"]
+                    self.total_steps = ev["total_steps"]
+                    self.subtitle_var.set(
+                        f"{ev['device']}  │  {ev['params']:,} params  │  "
+                        f"Vocab {ev['vocab_size']}  │  Batch {ev['batch_size']}  │  "
+                        f"Ckpt: {ev['checkpoint']}"
+                    )
+                    self.kpi_vars["epoch"].set(f"0 / {self.total_epochs}")
+                    self.status_badge.configure(text="TRAINING", fg=self.GREEN)
+                    self.footer_var.set("Validation suite built — starting training...")
+
+                elif etype == "stage":
+                    p_idx = ev["phase_idx"]
+                    self.phase_badge.configure(text=f"PHASE {p_idx}/5")
+                    self.footer_var.set(f"Curriculum -> {ev['name']}")
+                    if ev["epoch"] > 1:
+                        self.cer_chart.add_vline(ev["epoch"], f"P{p_idx}")
+                        self.loss_chart.add_vline(ev["global_step"], f"P{p_idx}")
+                        needs_chart_redraw = True
+
+                elif etype == "step":
+                    ep = ev["epoch"]
+                    gstep = ev["global_step"]
+                    self.kpi_vars["epoch"].set(f"{ep} / {self.total_epochs}")
+                    self.kpi_vars["train_loss"].set(f"{ev['loss']:.3f}")
+                    self.kpi_vars["audio_rate"].set(f"{ev['audio_rate']:,.0f} s/s")
+                    self.kpi_vars["eta"].set(f"{ev['eta_min']:.1f}m │ {ev['lr']:.1e}")
+                    self.progress["value"] = min(100.0, 100.0 * gstep / max(1, self.total_steps))
+                    self.loss_chart.append("train", gstep, ev["loss"])
+                    needs_chart_redraw = True
+
+                elif etype == "validating":
+                    self.status_badge.configure(text="VALIDATING", fg=self.CYAN)
+
+                elif etype == "val":
+                    ep = ev["epoch"]
+                    self.status_badge.configure(text="TRAINING", fg=self.GREEN)
+                    self.kpi_vars["val_loss"].set(f"{ev['loss']:.3f}")
+                    self.kpi_vars["best_cer"].set(f"{ev['best_cer']:.2%}")
+
+                    self.loss_chart.append("val", ev["global_step"], ev["loss"])
+                    self.cer_chart.append("overall", ep, ev["cer"] * 100.0)
+                    self.cer_chart.append("easy", ep, ev["easy_cer"] * 100.0)
+                    self.cer_chart.append("med", ep, ev["med_cer"] * 100.0)
+                    self.cer_chart.append("hard", ep, ev["hard_cer"] * 100.0)
+                    self.cer_chart.append("dead", ep, ev["dead_cer"] * 100.0)
+                    self.cer_chart.append("rand", ep, ev["rand_cer"] * 100.0)
+                    needs_chart_redraw = True
+
+                    self.latest_val_epoch = ep
+                    self.latest_val_results = ev["results"]
+                    self.val_title_var.set(
+                        f"LIVE VALIDATION — Epoch {ep:02d} (CER {ev['cer']:.2%})"
+                    )
+                    self._render_validation_list()
+
+                    star = " ★ New Best Saved!" if ev["improved"] else ""
+                    self.footer_var.set(
+                        f"Epoch {ep:02d} done ({ev['ep_dt']:.1f}s) │ Val Loss {ev['loss']:.3f} │ "
+                        f"CER {ev['cer']:.2%} [E {ev['easy_cer']:.1%} | M {ev['med_cer']:.1%} | "
+                        f"H {ev['hard_cer']:.1%} | D {ev['dead_cer']:.1%} | R {ev['rand_cer']:.1%}]{star}"
+                    )
+
+                elif etype == "done":
+                    self._training_finished = True
+                    stopped = ev.get("stopped", False)
+                    self.status_badge.configure(
+                        text="STOPPED" if stopped else "COMPLETE",
+                        fg=self.AMBER if stopped else self.GREEN,
+                    )
+                    self.stop_btn.configure(
+                        state="normal", text="Close Window", bg="#1e293b", fg=self.TEXT
+                    )
+                    self.footer_var.set(
+                        f"Training {'stopped' if stopped else 'complete'} in {ev['total_min']:.2f} min — "
+                        f"Best Val CER: {ev['best_cer']:.2%}"
+                    )
+
+                elif etype == "error":
+                    self._training_finished = True
+                    self.status_badge.configure(text="ERROR", fg=self.RED)
+                    self.stop_btn.configure(state="normal", text="Close Window")
+                    self.footer_var.set(f"Error: {ev['message']}")
+        except queue.Empty:
+            pass
+
+        if needs_chart_redraw:
+            self.loss_chart.redraw()
+            self.cer_chart.redraw()
+
+        self.root.after(50, self._poll_events)
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+# ===========================================================================
+# 9. Training & Validation Loop
 # ===========================================================================
 @torch.no_grad()
 def evaluate_validation(
@@ -1029,6 +1748,7 @@ def evaluate_validation(
     bucket_cers: Dict[str, List[float]] = {"easy": [], "med": [], "hard": [], "dead": [], "rand": []}
     all_cers: List[float] = []
     examples: Dict[str, Tuple[str, str, float, Dict[str, Any]]] = {}
+    results: List[Dict[str, Any]] = []
 
     for start in range(0, len(val_items), batch_size):
         slice_items = val_items[start : start + batch_size]
@@ -1051,6 +1771,15 @@ def evaluate_validation(
             bucket = item["bucket"]
             all_cers.append(cer)
             bucket_cers[bucket].append(cer)
+            results.append(
+                {
+                    "bucket": bucket,
+                    "ref": ref,
+                    "pred": pred,
+                    "cer": cer,
+                    "meta": item["meta"],
+                }
+            )
 
             if bucket not in examples:
                 examples[bucket] = (ref, pred, cer, item["meta"])
@@ -1066,6 +1795,7 @@ def evaluate_validation(
         "dead_cer": float(np.mean(bucket_cers["dead"])) if bucket_cers["dead"] else 1.0,
         "rand_cer": float(np.mean(bucket_cers["rand"])) if bucket_cers["rand"] else 1.0,
         "examples": examples,
+        "results": results,
     }
 
 
@@ -1100,258 +1830,376 @@ def save_checkpoint(
     )
 
 
-def run_training(args: argparse.Namespace, logger: logging.Logger) -> None:
-    device = resolve_device(args.device)
-    use_amp = device.type == "cuda"
+def run_training(
+    args: argparse.Namespace,
+    logger: logging.Logger,
+    event_queue: Optional["queue.Queue[Dict[str, Any]]"] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> None:
+    def emit(payload: Dict[str, Any]) -> None:
+        if event_queue is not None:
+            event_queue.put(payload)
 
-    fe_cfg = FrontendConfig()
-    frontend = CausalSpectrogramFrontend(fe_cfg).to(device)
-    model_cfg = ModelConfig(
-        n_freq=fe_cfg.n_freq,
-        vocab_size=len(VOCAB),
-        d_model=args.d_model,
-        n_heads=args.n_heads,
-        n_layers=args.n_layers,
-        ffn_dim=args.d_model * 4,
-        chunk_size=args.chunk_size,
-        left_chunks=args.left_chunks,
-        dropout=args.dropout,
-    )
+    def should_stop() -> bool:
+        return stop_event is not None and stop_event.is_set()
 
-    model = StreamingMorseTransformer(**asdict(model_cfg)).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
-    total_steps = args.epochs * args.steps_per_epoch
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer,
-        max_lr=args.lr,
-        total_steps=total_steps,
-        pct_start=0.08,
-        anneal_strategy="cos",
-    )
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    ctc_loss_fn = nn.CTCLoss(blank=BLANK_ID, zero_infinity=True)
+    try:
+        device = resolve_device(args.device)
+        use_amp = device.type == "cuda"
 
-    start_epoch = 1
-    best_cer = float("inf")
-    best_val_loss = float("inf")
-    sched_steps = 0
-
-    if args.resume and os.path.exists(args.checkpoint):
-        ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-        ckpt_vocab = ckpt.get("vocab", [])
-        if len(ckpt_vocab) != len(VOCAB):
-            raise ValueError(
-                f"Checkpoint vocab size ({len(ckpt_vocab)}) does not match current vocab ({len(VOCAB)} with '\\n'). "
-                f"Start a fresh run (without --resume) or save to a new --checkpoint path."
-            )
-        model.load_state_dict(ckpt["model_state"])
-        optimizer.load_state_dict(ckpt["optimizer_state"])
-        if "scheduler_state" in ckpt:
-            scheduler.load_state_dict(ckpt["scheduler_state"])
-        if "scaler_state" in ckpt:
-            scaler.load_state_dict(ckpt["scaler_state"])
-        start_epoch = int(ckpt.get("epoch", 0)) + 1
-        best_cer = float(ckpt.get("best_cer", float("inf")))
-        best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
-        sched_steps = int(ckpt.get("sched_steps", (start_epoch - 1) * args.steps_per_epoch))
-        logger.info(
-            f"Resumed checkpoint '{args.checkpoint}' from epoch {start_epoch - 1} "
-            f"(best CER: {best_cer:.2%}, best val loss: {best_val_loss:.3f})"
+        fe_cfg = FrontendConfig()
+        frontend = CausalSpectrogramFrontend(fe_cfg).to(device)
+        model_cfg = ModelConfig(
+            n_freq=fe_cfg.n_freq,
+            vocab_size=len(VOCAB),
+            d_model=args.d_model,
+            n_heads=args.n_heads,
+            n_layers=args.n_layers,
+            ffn_dim=args.d_model * 4,
+            chunk_size=args.chunk_size,
+            left_chunks=args.left_chunks,
+            dropout=args.dropout,
         )
 
-    n_params = sum(p.numel() for p in model.parameters())
-    chunk_ms = model_cfg.chunk_size * 2 * fe_cfg.hop_ms
-    ctx_sec = (model_cfg.chunk_size * model_cfg.left_chunks * 2 * fe_cfg.hop_ms) / 1000.0
+        model = StreamingMorseTransformer(**asdict(model_cfg)).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+        total_steps = args.epochs * args.steps_per_epoch
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            optimizer,
+            max_lr=args.lr,
+            total_steps=total_steps,
+            pct_start=0.08,
+            anneal_strategy="cos",
+        )
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+        ctc_loss_fn = nn.CTCLoss(blank=BLANK_ID, zero_infinity=True)
 
-    log_banner(logger, "STREAMING MORSE TRANSFORMER — GPU GENERATOR TRAINING")
-    log_kv_table(
-        logger,
-        [
-            ("Device", f"{device} (AMP: {'ON' if use_amp else 'OFF'})"),
-            ("Audio Synthesis", f"Direct batched on {device.type.upper()} (zero DataLoader overhead)"),
-            ("Parameters", f"{n_params:,}"),
-            ("Vocab Size", f"{len(VOCAB)} tokens (blank + space + newline + {len(MORSE_CODE)} symbols)"),
-            ("Audio Front-End", f"{fe_cfg.sample_rate} Hz | FFT={fe_cfg.n_fft} | Hop={fe_cfg.hop_ms:.1f} ms | {fe_cfg.n_freq} bins (250–1250 Hz)"),
-            ("Streaming Window", f"Chunk={model_cfg.chunk_size} tok ({chunk_ms:.0f} ms) | Left Cache={model_cfg.left_chunks} chunks ({ctx_sec:.2f} s)"),
-            ("Schedule", f"{args.epochs} epochs x {args.steps_per_epoch} steps (batch={args.batch_size}, total={total_steps:,} steps)"),
-            ("Curriculum", "ON (5-phase ramp incl. Dead Air & Arbitrary Random)" if args.curriculum else "OFF (Phase 5 Arbitrary Random from Epoch 1)"),
-            ("Checkpoint Path", args.checkpoint),
-        ],
-    )
+        start_epoch = 1
+        best_cer = float("inf")
+        best_val_loss = float("inf")
+        sched_steps = 0
 
-    logger.info(f"Building fixed validation suite ({args.val_samples} deterministic samples across easy/med/hard/dead/rand)...")
-    t_val_build = time.perf_counter()
-    val_items = build_fixed_validation_set(frontend, n_samples=args.val_samples, device=device, seed=2026)
-    logger.info(f"Validation suite ready in {time.perf_counter() - t_val_build:.2f}s.")
-
-    prev_stage_name: Optional[str] = None
-    global_step = (start_epoch - 1) * args.steps_per_epoch
-    train_start_time = time.perf_counter()
-
-    for epoch in range(start_epoch, args.epochs + 1):
-        stage = get_stage_for_epoch(epoch, args.epochs, use_curriculum=args.curriculum)
-        if stage.name != prev_stage_name:
-            log_banner(logger, f"CURRICULUM -> {stage.name}")
-            log_kv_table(
-                logger,
-                [
-                    ("Text Mode", "100% Arbitrary Random (0% ham bias)" if stage.text_mode == "pure_random" else "Mixed (random groups + callsigns + ham words)"),
-                    ("WPM Range", f"{stage.wpm_range[0]:.0f} – {stage.wpm_range[1]:.0f} WPM"),
-                    ("Pitch Range", f"{stage.pitch_range[0]:.0f} – {stage.pitch_range[1]:.0f} Hz"),
-                    ("SNR Range", f"{stage.snr_range[0]:+.1f} to {stage.snr_range[1]:+.1f} dB"),
-                    ("Noise Types", ", ".join(stage.noise_types)),
-                    ("Speed Dev / Drift / FW", f"{stage.p_speed_dev:.0%} / {stage.p_drift:.0%} / {stage.p_farnsworth:.0%}"),
-                    (
-                        "Long Pauses / Dead Air",
-                        f"Pause prob {stage.long_pause_prob:.0%} ({stage.long_pause_sec[0]:.1f}–{stage.long_pause_sec[1]:.1f}s -> '\\n') | "
-                        f"Pad {stage.pad_sec[0]:.2f}–{stage.pad_sec[1]:.2f}s | Pure dead air {stage.p_dead_air:.0%}",
-                    ),
-                ],
-            )
-            prev_stage_name = stage.name
-
-        epoch_rng = np.random.default_rng(epoch * 100_000 + args.seed)
-
-        model.train()
-        epoch_t0 = time.perf_counter()
-        window_t0 = epoch_t0
-        window_loss = 0.0
-        window_grad = 0.0
-        window_finite_grads = 0
-        window_skipped = 0
-        window_audio_sec = 0.0
-        window_steps = 0
-
-        for step_in_epoch in range(1, args.steps_per_epoch + 1):
-            batch = generate_gpu_batch(
-                stage=stage,
-                batch_size=args.batch_size,
-                frontend=frontend,
-                rng=epoch_rng,
-                device=device,
-                return_meta=False,
-            )
-
-            specs = batch["specs"]
-            tok_lens = batch["token_lengths"]
-            targets = batch["targets"]
-            tgt_lens = batch["target_lengths"]
-
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=use_amp):
-                logits = model(specs, valid_lengths=tok_lens)
-                loss = compute_ctc_and_dead_air_loss(logits, tok_lens, targets, tgt_lens, ctc_loss_fn)
-
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0))
-
-            scale_before = scaler.get_scale() if use_amp else 1.0
-            scaler.step(optimizer)
-            scaler.update()
-
-            # Only advance LR scheduler when optimizer actually stepped (fixes PyTorch AMP warning)
-            step_skipped = use_amp and (scaler.get_scale() < scale_before)
-            if not step_skipped and sched_steps < total_steps:
-                scheduler.step()
-                sched_steps += 1
-            elif step_skipped:
-                window_skipped += 1
-
-            global_step += 1
-            window_loss += float(loss.item())
-            if math.isfinite(grad_norm):
-                window_grad += grad_norm
-                window_finite_grads += 1
-            window_audio_sec += float(batch["audio_sec"])
-            window_steps += 1
-
-            if step_in_epoch % args.log_every == 0 or step_in_epoch == args.steps_per_epoch:
-                dt = max(1e-6, time.perf_counter() - window_t0)
-                avg_loss = window_loss / window_steps
-                avg_grad = (window_grad / window_finite_grads) if window_finite_grads > 0 else float("nan")
-                audio_rate = window_audio_sec / dt
-                lr_now = scheduler.get_last_lr()[0]
-                elapsed = time.perf_counter() - train_start_time
-                eta_sec = (elapsed / max(1, global_step)) * max(0, total_steps - global_step)
-                skip_note = f" │ Skipped {window_skipped}" if window_skipped > 0 else ""
-
-                logger.info(
-                    f"Epoch {epoch:02d}/{args.epochs:02d} │ "
-                    f"Step {step_in_epoch:04d}/{args.steps_per_epoch:04d} │ "
-                    f"Loss {avg_loss:6.3f} │ "
-                    f"Grad {avg_grad:5.2f} │ "
-                    f"LR {lr_now:.2e} │ "
-                    f"Audio {audio_rate:7.1f} s/s │ "
-                    f"ETA {eta_sec/60:4.1f}m{skip_note}"
+        if args.resume and os.path.exists(args.checkpoint):
+            ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+            ckpt_vocab = ckpt.get("vocab", [])
+            if len(ckpt_vocab) != len(VOCAB):
+                raise ValueError(
+                    f"Checkpoint vocab size ({len(ckpt_vocab)}) does not match current vocab ({len(VOCAB)} with '\\n'). "
+                    f"Start a fresh run (without --resume) or save to a new --checkpoint path."
                 )
-                window_t0 = time.perf_counter()
-                window_loss = 0.0
-                window_grad = 0.0
-                window_finite_grads = 0
-                window_skipped = 0
-                window_audio_sec = 0.0
-                window_steps = 0
+            model.load_state_dict(ckpt["model_state"])
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+            if "scheduler_state" in ckpt:
+                scheduler.load_state_dict(ckpt["scheduler_state"])
+            if "scaler_state" in ckpt:
+                scaler.load_state_dict(ckpt["scaler_state"])
+            start_epoch = int(ckpt.get("epoch", 0)) + 1
+            best_cer = float(ckpt.get("best_cer", float("inf")))
+            best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+            sched_steps = int(ckpt.get("sched_steps", (start_epoch - 1) * args.steps_per_epoch))
+            logger.info(
+                f"Resumed checkpoint '{args.checkpoint}' from epoch {start_epoch - 1} "
+                f"(best CER: {best_cer:.2%}, best val loss: {best_val_loss:.3f})"
+            )
 
-        # --- End-of-epoch validation ---
-        val_t0 = time.perf_counter()
-        metrics = evaluate_validation(model, val_items, ctc_loss_fn, device, batch_size=args.batch_size)
-        val_dt = time.perf_counter() - val_t0
-        ep_dt = time.perf_counter() - epoch_t0
+        n_params = sum(p.numel() for p in model.parameters())
+        chunk_ms = model_cfg.chunk_size * 2 * fe_cfg.hop_ms
+        ctx_sec = (model_cfg.chunk_size * model_cfg.left_chunks * 2 * fe_cfg.hop_ms) / 1000.0
 
-        logger.info("─" * 78)
-        logger.info(
-            f"EPOCH {epoch:02d} SUMMARY ({ep_dt:.1f}s train, {val_dt:.1f}s val) │ "
-            f"Val Loss: {metrics['loss']:.3f} │ "
-            f"Overall CER: {metrics['cer']:.2%} "
-            f"[Easy {metrics['easy_cer']:.2%} | Med {metrics['med_cer']:.2%} | "
-            f"Hard {metrics['hard_cer']:.2%} | Dead {metrics['dead_cer']:.2%} | Rand {metrics['rand_cer']:.2%}]"
+        log_banner(logger, "STREAMING MORSE TRANSFORMER — GPU GENERATOR TRAINING")
+        log_kv_table(
+            logger,
+            [
+                ("Device", f"{device} (AMP: {'ON' if use_amp else 'OFF'})"),
+                ("Audio Synthesis", f"Direct batched on {device.type.upper()} (zero DataLoader overhead)"),
+                ("Parameters", f"{n_params:,}"),
+                ("Vocab Size", f"{len(VOCAB)} tokens (blank + space + newline + {len(MORSE_CODE)} symbols)"),
+                ("Audio Front-End", f"{fe_cfg.sample_rate} Hz | FFT={fe_cfg.n_fft} | Hop={fe_cfg.hop_ms:.1f} ms | {fe_cfg.n_freq} bins (250–1250 Hz)"),
+                ("Streaming Window", f"Chunk={model_cfg.chunk_size} tok ({chunk_ms:.0f} ms) | Left Cache={model_cfg.left_chunks} chunks ({ctx_sec:.2f} s)"),
+                ("Schedule", f"{args.epochs} epochs x {args.steps_per_epoch} steps (batch={args.batch_size}, total={total_steps:,} steps)"),
+                ("Curriculum", "ON (5-phase ramp incl. Dead Air & Arbitrary Random)" if args.curriculum else "OFF (Phase 5 Arbitrary Random from Epoch 1)"),
+                ("Checkpoint Path", args.checkpoint),
+            ],
         )
 
-        for bucket_key in ("easy", "med", "hard", "dead", "rand"):
-            if bucket_key in metrics["examples"]:
-                ref, pred, cer, m = metrics["examples"][bucket_key]
-                snr_str = "clean" if m["snr_db"] is None else f"{m['snr_db']:+.1f}dB"
-                lp_str = f" | {m['num_long_pauses']}p" if m.get("num_long_pauses", 0) > 0 else ""
-                logger.info(
-                    f"  [{bucket_key.upper():<4}] {m['wpm_target']:4.1f} WPM | {m['pitch_hz']:6.1f} Hz | "
-                    f"{m['noise_type']:<7} ({snr_str}{lp_str}) | CER={cer:.1%}"
+        logger.info(f"Building fixed validation suite ({args.val_samples} deterministic samples across easy/med/hard/dead/rand)...")
+        t_val_build = time.perf_counter()
+        val_items = build_fixed_validation_set(frontend, n_samples=args.val_samples, device=device, seed=2026)
+        logger.info(f"Validation suite ready in {time.perf_counter() - t_val_build:.2f}s.")
+
+        emit(
+            {
+                "type": "init",
+                "device": f"{str(device).upper()} (AMP {'ON' if use_amp else 'OFF'})",
+                "params": n_params,
+                "vocab_size": len(VOCAB),
+                "batch_size": args.batch_size,
+                "epochs": args.epochs,
+                "total_steps": total_steps,
+                "checkpoint": args.checkpoint,
+            }
+        )
+
+        prev_stage_name: Optional[str] = None
+        global_step = (start_epoch - 1) * args.steps_per_epoch
+        train_start_time = time.perf_counter()
+        stopped_early = False
+        last_epoch = start_epoch - 1
+
+        for epoch in range(start_epoch, args.epochs + 1):
+            if should_stop():
+                stopped_early = True
+                break
+
+            phase_idx, stage = get_stage_for_epoch(epoch, args.epochs, use_curriculum=args.curriculum)
+            if stage.name != prev_stage_name:
+                log_banner(logger, f"CURRICULUM -> {stage.name}")
+                log_kv_table(
+                    logger,
+                    [
+                        ("Text Mode", "100% Arbitrary Random (0% ham bias)" if stage.text_mode == "pure_random" else "Mixed (random groups + callsigns + ham words)"),
+                        ("WPM Range", f"{stage.wpm_range[0]:.0f} – {stage.wpm_range[1]:.0f} WPM"),
+                        ("Pitch Range", f"{stage.pitch_range[0]:.0f} – {stage.pitch_range[1]:.0f} Hz"),
+                        ("SNR Range", f"{stage.snr_range[0]:+.1f} to {stage.snr_range[1]:+.1f} dB"),
+                        ("Noise Types", ", ".join(stage.noise_types)),
+                        ("Speed Dev / Drift / FW", f"{stage.p_speed_dev:.0%} / {stage.p_drift:.0%} / {stage.p_farnsworth:.0%}"),
+                        (
+                            "Long Pauses / Dead Air",
+                            f"Pause prob {stage.long_pause_prob:.0%} ({stage.long_pause_sec[0]:.1f}–{stage.long_pause_sec[1]:.1f}s -> '\\n') | "
+                            f"Pad {stage.pad_sec[0]:.2f}–{stage.pad_sec[1]:.2f}s | Pure dead air {stage.p_dead_air:.0%}",
+                        ),
+                    ],
                 )
-                logger.info(f"         TGT: {format_inline_text(ref)}")
-                logger.info(f"         PRD: {format_inline_text(pred)}")
+                prev_stage_name = stage.name
+                emit(
+                    {
+                        "type": "stage",
+                        "phase_idx": phase_idx,
+                        "name": stage.name,
+                        "epoch": epoch,
+                        "global_step": global_step,
+                    }
+                )
 
-        # Always save latest; update best on lower CER, or tied CER with lower val loss
-        improved = (metrics["cer"] < best_cer - 1e-6) or (
-            abs(metrics["cer"] - best_cer) <= 1e-6 and metrics["loss"] < best_val_loss
-        )
-        if improved:
-            best_cer = metrics["cer"]
-            best_val_loss = metrics["loss"]
+            epoch_rng = np.random.default_rng(epoch * 100_000 + args.seed)
+            model.train()
+            epoch_t0 = time.perf_counter()
+            window_t0 = epoch_t0
+            window_loss = 0.0
+            window_grad = 0.0
+            window_finite_grads = 0
+            window_skipped = 0
+            window_audio_sec = 0.0
+            window_steps = 0
+
+            for step_in_epoch in range(1, args.steps_per_epoch + 1):
+                if should_stop():
+                    stopped_early = True
+                    break
+
+                batch = generate_gpu_batch(
+                    stage=stage,
+                    batch_size=args.batch_size,
+                    frontend=frontend,
+                    rng=epoch_rng,
+                    device=device,
+                    return_meta=False,
+                )
+
+                specs = batch["specs"]
+                tok_lens = batch["token_lengths"]
+                targets = batch["targets"]
+                tgt_lens = batch["target_lengths"]
+
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", enabled=use_amp):
+                    logits = model(specs, valid_lengths=tok_lens)
+                    loss = compute_ctc_and_dead_air_loss(logits, tok_lens, targets, tgt_lens, ctc_loss_fn)
+
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0))
+
+                scale_before = scaler.get_scale() if use_amp else 1.0
+                scaler.step(optimizer)
+                scaler.update()
+
+                step_skipped = use_amp and (scaler.get_scale() < scale_before)
+                if not step_skipped and sched_steps < total_steps:
+                    scheduler.step()
+                    sched_steps += 1
+                elif step_skipped:
+                    window_skipped += 1
+
+                global_step += 1
+                window_loss += float(loss.item())
+                if math.isfinite(grad_norm):
+                    window_grad += grad_norm
+                    window_finite_grads += 1
+                window_audio_sec += float(batch["audio_sec"])
+                window_steps += 1
+
+                if step_in_epoch % args.log_every == 0 or step_in_epoch == args.steps_per_epoch:
+                    dt = max(1e-6, time.perf_counter() - window_t0)
+                    avg_loss = window_loss / window_steps
+                    avg_grad = (window_grad / window_finite_grads) if window_finite_grads > 0 else float("nan")
+                    audio_rate = window_audio_sec / dt
+                    lr_now = scheduler.get_last_lr()[0]
+                    elapsed = time.perf_counter() - train_start_time
+                    eta_sec = (elapsed / max(1, global_step)) * max(0, total_steps - global_step)
+                    skip_note = f" │ Skipped {window_skipped}" if window_skipped > 0 else ""
+
+                    logger.info(
+                        f"Epoch {epoch:02d}/{args.epochs:02d} │ "
+                        f"Step {step_in_epoch:04d}/{args.steps_per_epoch:04d} │ "
+                        f"Loss {avg_loss:6.3f} │ "
+                        f"Grad {avg_grad:5.2f} │ "
+                        f"LR {lr_now:.2e} │ "
+                        f"Audio {audio_rate:7.1f} s/s │ "
+                        f"ETA {eta_sec/60:4.1f}m{skip_note}"
+                    )
+                    emit(
+                        {
+                            "type": "step",
+                            "epoch": epoch,
+                            "step": step_in_epoch,
+                            "global_step": global_step,
+                            "loss": avg_loss,
+                            "grad": avg_grad,
+                            "lr": lr_now,
+                            "audio_rate": audio_rate,
+                            "eta_min": eta_sec / 60.0,
+                        }
+                    )
+                    window_t0 = time.perf_counter()
+                    window_loss = 0.0
+                    window_grad = 0.0
+                    window_finite_grads = 0
+                    window_skipped = 0
+                    window_audio_sec = 0.0
+                    window_steps = 0
+
+            last_epoch = epoch
+            if stopped_early:
+                last_path = os.path.splitext(args.checkpoint)[0] + "_last.pt"
+                save_checkpoint(
+                    last_path, model, optimizer, scheduler, scaler,
+                    model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
+                )
+                logger.info(f"Training stopped early — saved checkpoint -> '{last_path}'")
+                break
+
+            # --- End-of-epoch validation ---
+            emit({"type": "validating", "epoch": epoch})
+            val_t0 = time.perf_counter()
+            metrics = evaluate_validation(model, val_items, ctc_loss_fn, device, batch_size=args.batch_size)
+            val_dt = time.perf_counter() - val_t0
+            ep_dt = time.perf_counter() - epoch_t0
+
+            logger.info("─" * 78)
+            logger.info(
+                f"EPOCH {epoch:02d} SUMMARY ({ep_dt:.1f}s train, {val_dt:.1f}s val) │ "
+                f"Val Loss: {metrics['loss']:.3f} │ "
+                f"Overall CER: {metrics['cer']:.2%} "
+                f"[Easy {metrics['easy_cer']:.2%} | Med {metrics['med_cer']:.2%} | "
+                f"Hard {metrics['hard_cer']:.2%} | Dead {metrics['dead_cer']:.2%} | Rand {metrics['rand_cer']:.2%}]"
+            )
+
+            for bucket_key in ("easy", "med", "hard", "dead", "rand"):
+                if bucket_key in metrics["examples"]:
+                    ref, pred, cer, m = metrics["examples"][bucket_key]
+                    snr_str = "clean" if m["snr_db"] is None else f"{m['snr_db']:+.1f}dB"
+                    lp_str = f" | {m['num_long_pauses']}p" if m.get("num_long_pauses", 0) > 0 else ""
+                    logger.info(
+                        f"  [{bucket_key.upper():<4}] {m['wpm_target']:4.1f} WPM | {m['pitch_hz']:6.1f} Hz | "
+                        f"{m['noise_type']:<7} ({snr_str}{lp_str}) | CER={cer:.1%}"
+                    )
+                    logger.info(f"         TGT: {format_inline_text(ref)}")
+                    logger.info(f"         PRD: {format_inline_text(pred)}")
+
+            improved = (metrics["cer"] < best_cer - 1e-6) or (
+                abs(metrics["cer"] - best_cer) <= 1e-6 and metrics["loss"] < best_val_loss
+            )
+            if improved:
+                best_cer = metrics["cer"]
+                best_val_loss = metrics["loss"]
+                save_checkpoint(
+                    args.checkpoint, model, optimizer, scheduler, scaler,
+                    model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
+                )
+                logger.info(
+                    f"  ★ New best checkpoint saved -> '{args.checkpoint}' "
+                    f"(CER: {best_cer:.2%}, Val Loss: {best_val_loss:.3f})"
+                )
+
+            last_path = os.path.splitext(args.checkpoint)[0] + "_last.pt"
             save_checkpoint(
-                args.checkpoint, model, optimizer, scheduler, scaler,
+                last_path, model, optimizer, scheduler, scaler,
                 model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
             )
-            logger.info(
-                f"  ★ New best checkpoint saved -> '{args.checkpoint}' "
-                f"(CER: {best_cer:.2%}, Val Loss: {best_val_loss:.3f})"
+            logger.info("─" * 78)
+
+            emit(
+                {
+                    "type": "val",
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "ep_dt": ep_dt,
+                    "loss": metrics["loss"],
+                    "cer": metrics["cer"],
+                    "best_cer": best_cer,
+                    "easy_cer": metrics["easy_cer"],
+                    "med_cer": metrics["med_cer"],
+                    "hard_cer": metrics["hard_cer"],
+                    "dead_cer": metrics["dead_cer"],
+                    "rand_cer": metrics["rand_cer"],
+                    "improved": improved,
+                    "results": metrics["results"],
+                }
             )
 
-        last_path = os.path.splitext(args.checkpoint)[0] + "_last.pt"
-        save_checkpoint(
-            last_path, model, optimizer, scheduler, scaler,
-            model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
+        total_min = (time.perf_counter() - train_start_time) / 60.0
+        status_word = "STOPPED" if stopped_early else "COMPLETE"
+        log_banner(
+            logger,
+            f"TRAINING {status_word} at Epoch {last_epoch} ({total_min:.2f} min) — Best Val CER: {best_cer:.2%}",
         )
-        logger.info("─" * 78)
+        emit(
+            {
+                "type": "done",
+                "stopped": stopped_early,
+                "total_min": total_min,
+                "best_cer": best_cer,
+            }
+        )
+    except Exception as exc:
+        logger.exception("Training failed with an exception:")
+        emit({"type": "error", "message": str(exc)})
+        if event_queue is None:
+            raise
 
-    total_min = (time.perf_counter() - train_start_time) / 60.0
-    log_banner(logger, f"TRAINING COMPLETE in {total_min:.2f} min — Best Val CER: {best_cer:.2%}")
+
+def run_training_with_gui(args: argparse.Namespace, logger: logging.Logger) -> None:
+    """Launches Tkinter dashboard on main thread and runs GPU training on a worker thread."""
+    ev_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+    stop_event = threading.Event()
+
+    gui = MorseTrainingGUI(ev_queue, stop_event)
+    worker = threading.Thread(
+        target=run_training,
+        args=(args, logger, ev_queue, stop_event),
+        daemon=True,
+    )
+    worker.start()
+    gui.run()
+    stop_event.set()
+    worker.join(timeout=5.0)
 
 
 # ===========================================================================
-# 9. Arbitrary-Length WAV Reader, Resampler & Streaming Decoder
+# 10. Arbitrary-Length WAV Reader, Resampler & Streaming Decoder
 # ===========================================================================
 def load_wav_mono_float32(wav_path: str) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Loads 8/16/24/32-bit PCM WAV files of any channel count into mono float32 [-1, 1]."""
     with wave.open(wav_path, "rb") as wf:
         n_channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
@@ -1387,7 +2235,6 @@ def load_wav_mono_float32(wav_path: str) -> Tuple[np.ndarray, Dict[str, Any]]:
 
 
 def resample_audio_fft(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
-    """Anti-aliased FFT block resampler (pure NumPy, zero external dependencies)."""
     if orig_sr == target_sr or len(audio) == 0:
         return audio
 
@@ -1531,7 +2378,7 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
 
 
 # ===========================================================================
-# 10. Equivalence Verification & CPU Latency Self-Test
+# 11. Equivalence Verification & CPU Latency Self-Test
 # ===========================================================================
 def run_verify(args: argparse.Namespace, logger: logging.Logger) -> None:
     torch.manual_seed(0)
@@ -1583,7 +2430,7 @@ def run_verify(args: argparse.Namespace, logger: logging.Logger) -> None:
 
 
 # ===========================================================================
-# 11. CLI Entrypoint
+# 12. CLI Entrypoint
 # ===========================================================================
 def resolve_device(choice: str) -> torch.device:
     if choice == "auto":
@@ -1593,12 +2440,19 @@ def resolve_device(choice: str) -> torch.device:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Streaming Morse Code Transformer — GPU On-the-Fly Trainer & Streaming WAV Decoder"
+        description="Streaming Morse Code Transformer — GPU On-the-Fly Trainer, Live GUI & Streaming WAV Decoder"
     )
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--train", action="store_true", help="Train on GPU/CPU using batched GPU morse_gen synthesis.")
     mode.add_argument("--decode-wav", type=str, metavar="PATH", help="Decode any length WAV file via streaming inference.")
     mode.add_argument("--verify", action="store_true", help="Run offline-vs-online parity test and CPU latency check.")
+
+    # GUI switch
+    p.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch live dark-mode training GUI with loss/CER graphs and colorized validation output list.",
+    )
 
     # Checkpoint & device
     p.add_argument("--checkpoint", type=str, default="morse_transformer_best.pt", help="Checkpoint file path.")
@@ -1639,6 +2493,9 @@ if __name__ == "__main__":
     if args.verify:
         run_verify(args, logger)
     elif args.train:
-        run_training(args, logger)
+        if args.gui:
+            run_training_with_gui(args, logger)
+        else:
+            run_training(args, logger)
     elif args.decode_wav:
         decode_wav_file(args, logger)
