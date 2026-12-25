@@ -14,9 +14,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
-from morse_gen import MORSE_CODE, generate_morse_sample
+from morse_gen import MORSE_CODE, generate_morse_batch
 
 
 # ===========================================================================
@@ -72,11 +71,19 @@ def log_kv_table(logger: logging.Logger, rows: List[Tuple[str, Any]]) -> None:
         logger.info(f"  {k:<{key_w}}: {v}")
 
 
+def format_inline_text(text: str) -> str:
+    """Formats transcript for single-line validation logs (shows '\\n' as '↵')."""
+    if not text:
+        return "<dead air / silence>"
+    return text.replace("\n", " ↵ ")
+
+
 # ===========================================================================
-# 1. Vocabulary, Text Generator & Streaming CTC Decoding
+# 1. Vocabulary, Text Generators & Streaming CTC Decoding
 # ===========================================================================
 BLANK_ID = 0
-VOCAB: List[str] = ["<blank>", " "] + sorted(MORSE_CODE.keys())
+ALL_MORSE_CHARS: List[str] = sorted(MORSE_CODE.keys())
+VOCAB: List[str] = ["<blank>", " ", "\n"] + ALL_MORSE_CHARS
 CHAR_TO_ID: Dict[str, int] = {ch: idx for idx, ch in enumerate(VOCAB)}
 ID_TO_CHAR: Dict[int, str] = {idx: ch for idx, ch in enumerate(VOCAB)}
 
@@ -88,32 +95,33 @@ COMMON_WORDS = [
     "73", "88", "K", "KN", "BK", "PSE", "UR", "MY", "IS", "IN", "ON", "THE",
     "AND", "FOR", "WITH", "BAND", "WAVE", "FREQ", "TIME", "SPEED", "CLEAR",
 ]
-ALPHANUM = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-PUNCT = list(".,?/=+-")
+LETTERS = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+DIGITS = list("0123456789")
+ALPHANUM = LETTERS + DIGITS
+PUNCT = list(".,?/=+-'!")
 
 
-def generate_random_text(rng: np.random.Generator, target_chars: int) -> str:
+def generate_mixed_text(rng: np.random.Generator, target_chars: int) -> str:
     """
-    Produces a balanced mix of amateur-radio prose, synthetic callsigns,
-    and purely random alphanumeric/punctuation groups so the decoder learns
-    true Morse timing rather than memorizing English spelling.
+    Balanced mix of random alphanumeric/punctuation groups, synthetic callsigns,
+    and amateur-radio words used during Phases 1-4.
     """
-    mode = rng.choice(["words", "callsigns", "random_groups", "mixed"], p=[0.30, 0.20, 0.30, 0.20])
+    mode = rng.choice(["words", "callsigns", "random_groups", "mixed"], p=[0.20, 0.15, 0.45, 0.20])
     parts: List[str] = []
     cur_len = 0
 
     while cur_len < target_chars:
-        kind = mode if mode != "mixed" else rng.choice(["words", "callsigns", "random_groups"])
+        kind = mode if mode != "mixed" else rng.choice(["words", "callsigns", "random_groups"], p=[0.25, 0.25, 0.50])
         if kind == "words":
             token = str(rng.choice(COMMON_WORDS))
         elif kind == "callsigns":
-            prefix = "".join(rng.choice(list("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), size=int(rng.integers(1, 3))))
+            prefix = "".join(rng.choice(LETTERS, size=int(rng.integers(1, 3))))
             digit = str(rng.integers(0, 10))
-            suffix = "".join(rng.choice(list("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), size=int(rng.integers(1, 4))))
+            suffix = "".join(rng.choice(LETTERS, size=int(rng.integers(1, 4))))
             token = f"{prefix}{digit}{suffix}"
         else:
-            grp_len = int(rng.integers(2, 6))
-            pool = ALPHANUM + (PUNCT if rng.random() < 0.25 else [])
+            grp_len = int(rng.integers(1, 7))
+            pool = ALPHANUM + (PUNCT if rng.random() < 0.30 else [])
             token = "".join(rng.choice(pool, size=grp_len))
 
         parts.append(token)
@@ -123,11 +131,85 @@ def generate_random_text(rng: np.random.Generator, target_chars: int) -> str:
     return text[: max(3, target_chars)].strip()
 
 
-def encode_text(text: str) -> List[int]:
-    return [CHAR_TO_ID[ch] for ch in text if ch in CHAR_TO_ID and ch != "<blank>"]
+def generate_arbitrary_random_text(rng: np.random.Generator, target_chars: int) -> str:
+    """
+    Zero-prior arbitrary random Morse generator (Phase 5).
+    Eliminates all English/ham-radio language bias by training across:
+      - Uniform random groups over all 45 Morse symbols (including 1-char bursts)
+      - Repeat-stress sequences (e.g. 'EE', '55', '//') to sharpen CTC blank timing
+      - Numeric & punctuation-heavy telemetry/code groups
+      - Unbroken space-free cipher/ID streams (with occasional explicit '\\n' pauses)
+    """
+    target_chars = max(1, int(target_chars))
+    if target_chars == 1:
+        return str(rng.choice(ALL_MORSE_CHARS))
+
+    pattern = str(
+        rng.choice(
+            ["uniform_groups", "repeat_stress", "numeric_punct", "unbroken_stream"],
+            p=[0.45, 0.20, 0.20, 0.15],
+        )
+    )
+
+    if pattern == "unbroken_stream":
+        chars = rng.choice(ALL_MORSE_CHARS, size=target_chars).tolist()
+        # Occasionally insert a mid-stream explicit long pause ('\n')
+        if target_chars >= 6 and rng.random() < 0.30:
+            split_at = int(rng.integers(2, target_chars - 2))
+            return "".join(chars[:split_at]) + "\n" + "".join(chars[split_at:])
+        return "".join(chars)
+
+    if pattern == "repeat_stress":
+        out: List[str] = []
+        prev_ch = str(rng.choice(ALL_MORSE_CHARS))
+        out.append(prev_ch)
+        chars_since_space = 1
+        next_gap_at = int(rng.integers(1, 7))
+        while len(out) < target_chars:
+            if chars_since_space >= next_gap_at and len(out) < target_chars - 1:
+                out.append(" ")
+                chars_since_space = 0
+                next_gap_at = int(rng.integers(1, 7))
+                prev_ch = str(rng.choice(ALL_MORSE_CHARS))
+                out.append(prev_ch)
+                chars_since_space = 1
+            else:
+                # 25% chance to deliberately repeat the previous symbol
+                ch = prev_ch if rng.random() < 0.25 else str(rng.choice(ALL_MORSE_CHARS))
+                out.append(ch)
+                prev_ch = ch
+                chars_since_space += 1
+        return "".join(out).strip()
+
+    # "uniform_groups" or "numeric_punct"
+    pool = ALL_MORSE_CHARS if pattern == "uniform_groups" else (DIGITS * 3 + PUNCT * 2 + LETTERS)
+    parts: List[str] = []
+    cur_len = 0
+    while cur_len < target_chars:
+        grp_len = int(rng.integers(1, 9 if pattern == "uniform_groups" else 7))
+        token = "".join(rng.choice(pool, size=grp_len))
+        parts.append(token)
+        cur_len += len(token) + 1
+
+    text = " ".join(parts)[:target_chars].strip()
+    return text if text else str(rng.choice(ALL_MORSE_CHARS))
 
 
-def greedy_ctc_decode(logits_2d: torch.Tensor, valid_len: Optional[int] = None) -> str:
+def generate_text_for_mode(rng: np.random.Generator, target_chars: int, text_mode: str) -> str:
+    if text_mode == "pure_random":
+        return generate_arbitrary_random_text(rng, target_chars)
+    return generate_mixed_text(rng, target_chars)
+
+
+def encode_text(text: str, char_to_id: Dict[str, int] = CHAR_TO_ID) -> List[int]:
+    return [char_to_id[ch] for ch in text if ch in char_to_id and ch != "<blank>"]
+
+
+def greedy_ctc_decode(
+    logits_2d: torch.Tensor,
+    valid_len: Optional[int] = None,
+    id_to_char: Dict[int, str] = ID_TO_CHAR,
+) -> str:
     """Greedy CTC decode for a single (T, V) tensor."""
     if valid_len is not None:
         logits_2d = logits_2d[:valid_len]
@@ -136,7 +218,7 @@ def greedy_ctc_decode(logits_2d: torch.Tensor, valid_len: Optional[int] = None) 
     prev = BLANK_ID
     for tok in ids:
         if tok != BLANK_ID and tok != prev:
-            out.append(ID_TO_CHAR[tok])
+            out.append(id_to_char[tok])
         prev = tok
     return "".join(out)
 
@@ -144,7 +226,8 @@ def greedy_ctc_decode(logits_2d: torch.Tensor, valid_len: Optional[int] = None) 
 class StreamingCTCDecoder:
     """Maintains previous raw token across chunk boundaries to collapse repeats cleanly."""
 
-    def __init__(self) -> None:
+    def __init__(self, id_to_char: Optional[Dict[int, str]] = None) -> None:
+        self.id_to_char = id_to_char if id_to_char is not None else ID_TO_CHAR
         self.prev_token: int = BLANK_ID
         self.emitted: List[str] = []
 
@@ -163,7 +246,7 @@ class StreamingCTCDecoder:
         delta: List[str] = []
         for tok in ids:
             if tok != BLANK_ID and tok != self.prev_token:
-                ch = ID_TO_CHAR[tok]
+                ch = self.id_to_char[tok]
                 delta.append(ch)
                 self.emitted.append(ch)
             self.prev_token = tok
@@ -175,7 +258,7 @@ class StreamingCTCDecoder:
 
 
 def compute_cer(reference: str, hypothesis: str) -> float:
-    """Character Error Rate via Levenshtein edit distance."""
+    """Character Error Rate via Levenshtein edit distance (supports empty dead-air targets)."""
     ref = reference.strip()
     hyp = hypothesis.strip()
     if len(ref) == 0:
@@ -198,7 +281,7 @@ def compute_cer(reference: str, hypothesis: str) -> float:
 
 
 # ===========================================================================
-# 2. Causal Streaming-Invariant Spectrogram Front-End
+# 2. Causal Streaming-Invariant Spectrogram Front-End (1D & Batched GPU)
 # ===========================================================================
 @dataclass
 class FrontendConfig:
@@ -219,10 +302,10 @@ class FrontendConfig:
 
 class CausalSpectrogramFrontend(nn.Module):
     """
-    Converts 1D float32 audio into (1, n_freq, T_frames) normalized log-magnitude
+    Converts 1D (T,) or batched 2D (B, T) float32 audio into normalized log-magnitude
     spectrograms using `center=False` and per-frame frequency noise-floor normalization.
-    Because every frame depends ONLY on its own 512 samples, offline training and
-    infinite chunk-by-chunk WAV streaming produce mathematically identical inputs.
+    Offline batched GPU training and chunk-by-chunk WAV streaming produce mathematically
+    identical frames.
     """
 
     def __init__(self, cfg: FrontendConfig):
@@ -230,28 +313,60 @@ class CausalSpectrogramFrontend(nn.Module):
         self.cfg = cfg
         self.register_buffer("window", torch.hann_window(cfg.n_fft), persistent=False)
 
-    def forward(self, audio_1d: torch.Tensor) -> torch.Tensor:
-        if audio_1d.numel() < self.cfg.n_fft:
-            pad_len = self.cfg.n_fft - audio_1d.numel()
-            audio_1d = F.pad(audio_1d, (0, pad_len))
+    def forward(self, audio: torch.Tensor) -> torch.Tensor:
+        is_1d = audio.ndim == 1
+        if audio.size(-1) < self.cfg.n_fft:
+            audio = F.pad(audio, (0, self.cfg.n_fft - audio.size(-1)))
 
         stft = torch.stft(
-            audio_1d,
+            audio,
             n_fft=self.cfg.n_fft,
             hop_length=self.cfg.hop_length,
             win_length=self.cfg.n_fft,
-            window=self.window.to(audio_1d.device),
+            window=self.window.to(audio.device),
             center=False,
             return_complex=True,
         )
-        mag = stft[self.cfg.bin_low : self.cfg.bin_high, :].abs()
-        log_mag = torch.log1p(mag)
 
-        # Frame-local noise-floor subtraction + clamped scale (silence stays 0, noise ~N(0,1))
-        med = log_mag.median(dim=0, keepdim=True).values
-        std = log_mag.std(dim=0, keepdim=True).clamp(min=0.5)
+        if is_1d:
+            mag = stft[self.cfg.bin_low : self.cfg.bin_high, :].abs()
+        else:
+            mag = stft[:, self.cfg.bin_low : self.cfg.bin_high, :].abs()
+
+        log_mag = torch.log1p(mag)
+        med = log_mag.median(dim=-2, keepdim=True).values
+        std = log_mag.std(dim=-2, keepdim=True).clamp(min=0.5)
         norm = (log_mag - med) / std
-        return norm.unsqueeze(0)  # (1, n_freq, T_frames)
+
+        if is_1d:
+            return norm.unsqueeze(0)  # (1, n_freq, T_frames)
+        return norm.unsqueeze(1)      # (B, 1, n_freq, T_frames)
+
+    @torch.no_grad()
+    def forward_batch(
+        self, audio_batch: torch.Tensor, lengths: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Batched GPU front-end for variable-length waveforms."""
+        specs = self.forward(audio_batch)
+
+        mel_lens = torch.where(
+            lengths >= self.cfg.n_fft,
+            (lengths - self.cfg.n_fft) // self.cfg.hop_length + 1,
+            torch.ones_like(lengths),
+        )
+
+        t_mel = specs.size(-1)
+        if t_mel < 2:
+            specs = F.pad(specs, (0, 2 - t_mel))
+        elif t_mel % 2 == 1:
+            specs = F.pad(specs, (0, 1))
+
+        frame_idx = torch.arange(specs.size(-1), device=specs.device).unsqueeze(0)
+        valid_frames = (frame_idx < mel_lens.unsqueeze(1))[:, None, None, :]
+        specs = specs * valid_frames.to(specs.dtype)
+
+        token_lengths = (mel_lens // 2).clamp(min=1)
+        return specs, token_lengths
 
 
 # ===========================================================================
@@ -269,15 +384,11 @@ class RotaryEmbedding(nn.Module):
 
     def _build_cache(self, max_window: int) -> None:
         positions = torch.arange(max_window, device=self.inv_freq.device).float()
-        freqs = torch.outer(positions, self.inv_freq)  # (max_window, head_dim // 2)
+        freqs = torch.outer(positions, self.inv_freq)
         self.register_buffer("cos_table", freqs.cos(), persistent=False)
         self.register_buffer("sin_table", freqs.sin(), persistent=False)
 
     def apply(self, x: torch.Tensor, start_pos: int) -> torch.Tensor:
-        """
-        x: (B, H, T, D)
-        Rotates tokens along time using positions [start_pos, ..., start_pos + T - 1].
-        """
         T = x.size(2)
         needed = start_pos + T
         if needed > self.cos_table.size(0):
@@ -293,17 +404,10 @@ class RotaryEmbedding(nn.Module):
 # 4. Causal 2D CNN Stem (2x time downsampling, 4x freq downsampling)
 # ===========================================================================
 class CausalCNNStem(nn.Module):
-    """
-    Expects spectrograms of shape (B, 1, F, T_mel).
-    Uses left-only time padding so streaming chunks never leak future frames.
-    """
-
     def __init__(self, n_freq: int, d_model: int, channels: int = 32):
         super().__init__()
-        # Layer 1: kernel=(3,3), stride=(2,2) -> left time pad = k_t - s_t = 1
         self.conv1 = nn.Conv2d(1, channels, kernel_size=(3, 3), stride=(2, 2), padding=0)
         self.bn1 = nn.BatchNorm2d(channels)
-        # Layer 2: kernel=(3,3), stride=(2,1) -> left time pad = k_t - s_t = 2
         self.conv2 = nn.Conv2d(channels, channels, kernel_size=(3, 3), stride=(2, 1), padding=0)
         self.bn2 = nn.BatchNorm2d(channels)
 
@@ -317,24 +421,20 @@ class CausalCNNStem(nn.Module):
         c1_cache: Optional[torch.Tensor] = None,
         c2_cache: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # --- Conv1 with 1-frame left time cache ---
         if c1_cache is None:
-            c1_in = F.pad(x, (1, 0, 0, 0))  # pad left time by 1 zero frame
+            c1_in = F.pad(x, (1, 0, 0, 0))
         else:
             c1_in = torch.cat([c1_cache, x], dim=-1)
         new_c1_cache = c1_in[:, :, :, -1:]
-        # Symmetric padding on frequency axis (top=1, bottom=1)
         x1 = F.silu(self.bn1(self.conv1(F.pad(c1_in, (0, 0, 1, 1)))))
 
-        # --- Conv2 with 2-frame left time cache ---
         if c2_cache is None:
-            c2_in = F.pad(x1, (2, 0, 0, 0))  # pad left time by 2 zero frames
+            c2_in = F.pad(x1, (2, 0, 0, 0))
         else:
             c2_in = torch.cat([c2_cache, x1], dim=-1)
         new_c2_cache = c2_in[:, :, :, -2:]
         x2 = F.silu(self.bn2(self.conv2(F.pad(c2_in, (0, 0, 1, 1)))))
 
-        # (B, C, F2, T_tok) -> (B, T_tok, d_model)
         out = x2.permute(0, 3, 1, 2).contiguous().flatten(2)
         return self.proj(out), new_c1_cache, new_c2_cache
 
@@ -373,27 +473,24 @@ class ChunkedSelfAttention(nn.Module):
         rope: RotaryEmbedding,
         valid_lengths: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Full-sequence parallel pass used during GPU training."""
         B, T, D = x.shape
         q, k, v = self.qkv(x).chunk(3, dim=-1)
         q = rope.apply(self._split_heads(q), start_pos=0)
         k = rope.apply(self._split_heads(k), start_pos=0)
         v = self._split_heads(v)
 
-        # Whole-chunk mask: token i attends to chunk(i) - left_chunks .. chunk(i)
         idx = torch.arange(T, device=x.device)
         chunk_id = idx // self.chunk_size
         q_c = chunk_id[:, None]
         k_c = chunk_id[None, :]
-        mask = (k_c <= q_c) & (k_c >= q_c - self.left_chunks)  # (T, T)
+        mask = (k_c <= q_c) & (k_c >= q_c - self.left_chunks)
 
         if valid_lengths is not None:
-            k_valid = idx[None, :] < valid_lengths[:, None]  # (B, T)
+            k_valid = idx[None, :] < valid_lengths[:, None]
             q_pad = ~k_valid
             eye = torch.eye(T, dtype=torch.bool, device=x.device)
-            # Mask padded keys for valid queries; allow self-attend on padded queries to avoid NaN
             mask = (mask[None, :, :] & k_valid[:, None, :]) | (q_pad[:, :, None] & eye[None, :, :])
-            mask = mask[:, None, :, :]  # (B, 1, T, T)
+            mask = mask[:, None, :, :]
 
         attn_out = F.scaled_dot_product_attention(
             q,
@@ -412,10 +509,6 @@ class ChunkedSelfAttention(nn.Module):
         k_cache: Optional[torch.Tensor],
         v_cache: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Online streaming pass for one chunk of tokens (T <= chunk_size).
-        Stores UNROTATED keys so window positions stay bounded forever.
-        """
         B, T, D = x.shape
         q, k_new, v_new = self.qkv(x).chunk(3, dim=-1)
         q = self._split_heads(q)
@@ -431,15 +524,12 @@ class ChunkedSelfAttention(nn.Module):
             k_all = torch.cat([k_cache, k_new], dim=2)
             v_all = torch.cat([v_cache, v_new], dim=2)
 
-        # Local-window RoPE: identical relative offsets (k_pos - q_pos) to offline
         q_rot = rope.apply(q, start_pos=left_len)
         k_rot = rope.apply(k_all, start_pos=0)
 
-        # No mask needed: k_all holds exclusively the valid left cache + current chunk
         attn_out = F.scaled_dot_product_attention(q_rot, k_rot, v_all, dropout_p=0.0)
         attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, D)
 
-        # Retain the most recent `max_left` unrotated K/V tokens
         new_k_cache = k_all[:, :, -self.max_left :, :]
         new_v_cache = v_all[:, :, -self.max_left :, :]
         return self.out_proj(attn_out), new_k_cache, new_v_cache
@@ -563,10 +653,6 @@ class StreamingMorseTransformer(nn.Module):
     def forward(
         self, spec: torch.Tensor, valid_lengths: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        """
-        Offline parallel forward pass for training.
-        spec: (B, 1, F, T_mel) -> logits: (B, T_tok, vocab_size)
-        """
         x, _, _ = self.stem(spec)
         for block in self.blocks:
             x = block.forward_offline(x, self.rope, valid_lengths=valid_lengths)
@@ -576,10 +662,6 @@ class StreamingMorseTransformer(nn.Module):
     def forward_chunk(
         self, spec_chunk: torch.Tensor, state: StreamingState
     ) -> Tuple[torch.Tensor, StreamingState]:
-        """
-        Streaming forward pass for ONE chunk of length T_mel = 2 * chunk_size
-        (only the final EOF chunk may be shorter, minimum 2 frames).
-        """
         x, new_c1, new_c2 = self.stem(spec_chunk, state.c1_cache, state.c2_cache)
         new_ks, new_vs = [], []
         for i, block in enumerate(self.blocks):
@@ -594,7 +676,7 @@ class StreamingMorseTransformer(nn.Module):
 
 
 # ===========================================================================
-# 7. Curriculum Stages & On-the-Fly Generator Dataset
+# 7. 5-Phase Curriculum & Direct GPU Batch Synthesis
 # ===========================================================================
 @dataclass
 class CurriculumStage:
@@ -605,6 +687,14 @@ class CurriculumStage:
     noise_types: Tuple[str, ...]
     p_speed_dev: float
     p_drift: float
+    p_farnsworth: float = 0.0
+    long_pause_prob: float = 0.0
+    long_pause_sec: Tuple[float, float] = (1.5, 4.0)
+    pad_sec: Tuple[float, float] = (0.15, 0.35)
+    p_dead_air: float = 0.0
+    empty_duration_sec: Tuple[float, float] = (1.5, 4.0)
+    target_sec_range: Tuple[float, float] = (3.0, 7.5)
+    text_mode: str = "mixed"  # "mixed" (ham + callsigns + random) or "pure_random" (zero language prior)
 
 
 CURRICULUM_STAGES: List[CurriculumStage] = [
@@ -616,6 +706,12 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         noise_types=("none", "white"),
         p_speed_dev=0.0,
         p_drift=0.0,
+        p_farnsworth=0.0,
+        long_pause_prob=0.0,
+        pad_sec=(0.15, 0.35),
+        p_dead_air=0.0,
+        target_sec_range=(3.0, 7.5),
+        text_mode="mixed",
     ),
     CurriculumStage(
         name="Phase 2: Generalization (Speed, Pitch & Fading)",
@@ -625,6 +721,12 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         noise_types=("none", "white", "pink", "brown", "qsb"),
         p_speed_dev=0.50,
         p_drift=0.35,
+        p_farnsworth=0.10,
+        long_pause_prob=0.0,
+        pad_sec=(0.15, 0.45),
+        p_dead_air=0.0,
+        target_sec_range=(3.0, 7.5),
+        text_mode="mixed",
     ),
     CurriculumStage(
         name="Phase 3: Hard Mode (Low SNR, Crackle & Full Drift)",
@@ -634,6 +736,46 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         noise_types=("none", "white", "pink", "brown", "crackle", "qsb", "mixed"),
         p_speed_dev=0.75,
         p_drift=0.60,
+        p_farnsworth=0.20,
+        long_pause_prob=0.0,
+        pad_sec=(0.15, 0.50),
+        p_dead_air=0.0,
+        target_sec_range=(3.0, 7.5),
+        text_mode="mixed",
+    ),
+    CurriculumStage(
+        name="Phase 4: Dead Air, Long Pauses & Real-World CW",
+        wpm_range=(6.0, 42.0),
+        pitch_range=(300.0, 1200.0),
+        snr_range=(-6.0, 18.0),
+        noise_types=("none", "white", "pink", "brown", "crackle", "qsb", "mixed"),
+        p_speed_dev=0.75,
+        p_drift=0.60,
+        p_farnsworth=0.25,
+        long_pause_prob=0.28,
+        long_pause_sec=(1.5, 4.0),
+        pad_sec=(0.15, 2.2),
+        p_dead_air=0.12,
+        empty_duration_sec=(1.5, 4.5),
+        target_sec_range=(2.5, 5.5),
+        text_mode="mixed",
+    ),
+    CurriculumStage(
+        name="Phase 5: Arbitrary Random Sequences, Spaces & Dead Air",
+        wpm_range=(6.0, 42.0),
+        pitch_range=(300.0, 1200.0),
+        snr_range=(-6.0, 18.0),
+        noise_types=("none", "white", "pink", "brown", "crackle", "qsb", "mixed"),
+        p_speed_dev=0.75,
+        p_drift=0.60,
+        p_farnsworth=0.25,
+        long_pause_prob=0.30,
+        long_pause_sec=(1.5, 4.0),
+        pad_sec=(0.15, 2.5),
+        p_dead_air=0.15,
+        empty_duration_sec=(1.5, 5.0),
+        target_sec_range=(1.5, 5.0),
+        text_mode="pure_random",
     ),
 ]
 
@@ -642,145 +784,232 @@ def get_stage_for_epoch(epoch: int, total_epochs: int, use_curriculum: bool) -> 
     if not use_curriculum:
         return CURRICULUM_STAGES[-1]
     frac = (epoch - 1) / max(1, total_epochs)
-    if frac < 0.25:
+    if frac < 0.15:
         return CURRICULUM_STAGES[0]
-    if frac < 0.60:
+    if frac < 0.35:
         return CURRICULUM_STAGES[1]
-    return CURRICULUM_STAGES[2]
+    if frac < 0.55:
+        return CURRICULUM_STAGES[2]
+    if frac < 0.75:
+        return CURRICULUM_STAGES[3]
+    return CURRICULUM_STAGES[4]
 
 
-def synthesize_one_item(
+@torch.no_grad()
+def generate_gpu_batch(
     stage: CurriculumStage,
+    batch_size: int,
     frontend: CausalSpectrogramFrontend,
     rng: np.random.Generator,
+    device: torch.device,
+    return_meta: bool = False,
 ) -> Dict[str, Any]:
-    """Generates one fresh Morse audio clip in RAM and converts it to a spectrogram."""
-    wpm = float(rng.uniform(*stage.wpm_range))
-    pitch = float(rng.uniform(*stage.pitch_range))
-    noise_type = str(rng.choice(stage.noise_types))
-    snr_db = None if noise_type == "none" else float(rng.uniform(*stage.snr_range))
-    speed_dev = bool(rng.random() < stage.p_speed_dev)
-    drift = bool(rng.random() < stage.p_drift)
+    """
+    Synthesizes a complete training/validation batch directly on `device` (CUDA)
+    using `generate_morse_batch` + batched STFT, with zero DataLoader overhead.
+    """
+    wpms = rng.uniform(stage.wpm_range[0], stage.wpm_range[1], size=batch_size).tolist()
+    pitches = rng.uniform(stage.pitch_range[0], stage.pitch_range[1], size=batch_size).tolist()
+    noise_types = rng.choice(stage.noise_types, size=batch_size).tolist()
+    snrs = [
+        None if nt == "none" else float(rng.uniform(*stage.snr_range))
+        for nt in noise_types
+    ]
+    speed_devs = (rng.random(batch_size) < stage.p_speed_dev).tolist()
+    drifts = (rng.random(batch_size) < stage.p_drift).tolist()
+    farnsworths = (rng.random(batch_size) < stage.p_farnsworth).tolist()
 
-    # Aim for ~3 to 8 seconds of audio regardless of WPM (keeps batch padding tight)
-    target_sec = float(rng.uniform(3.0, 8.0))
-    est_chars = int(np.clip(round((wpm * 5.0 / 60.0) * target_sec), 4, 28))
-    text = generate_random_text(rng, target_chars=est_chars)
+    min_chars = 1 if stage.text_mode == "pure_random" else 4
+    texts: List[str] = []
+    for i in range(batch_size):
+        if stage.p_dead_air > 0.0 and rng.random() < stage.p_dead_air:
+            texts.append("")  # pure dead-air / static clip
+        else:
+            target_sec = float(rng.uniform(*stage.target_sec_range))
+            est_chars = int(np.clip(round((wpms[i] * 5.0 / 60.0) * target_sec), min_chars, 28))
+            texts.append(generate_text_for_mode(rng, target_chars=est_chars, text_mode=stage.text_mode))
 
-    audio_np, meta = generate_morse_sample(
-        data=text,
-        pitch=pitch,
-        speed=wpm,
-        noise_intensity=snr_db,
-        noise_type=noise_type,
-        speed_deviation=speed_dev,
-        drift=drift,
+    audio_b, lengths, clean_texts, metas = generate_morse_batch(
+        texts=texts,
+        pitches=pitches,
+        speeds=wpms,
+        noise_intensities=snrs,
+        noise_types=noise_types,
+        speed_deviations=speed_devs,
+        drifts=drifts,
+        farnsworth=farnsworths,
+        long_pause_prob=stage.long_pause_prob,
+        long_pause_sec=stage.long_pause_sec,
+        long_pause_token="\n",
         sample_rate=frontend.cfg.sample_rate,
-        pad_sec=float(rng.uniform(0.15, 0.35)),
+        pad_sec=stage.pad_sec,
+        empty_duration_sec=stage.empty_duration_sec,
         seed=int(rng.integers(0, 2**31 - 1)),
+        device=device,
+        return_meta=return_meta,
     )
 
-    with torch.no_grad():
-        spec = frontend(torch.from_numpy(audio_np))  # (1, 65, T_mel)
+    specs, token_lengths = frontend.forward_batch(audio_b, lengths)
+    audio_sec = float(lengths.sum().item()) / float(frontend.cfg.sample_rate)
 
-    targets = torch.tensor(encode_text(meta["text"]), dtype=torch.long)
+    encoded = [encode_text(txt) for txt in clean_texts]
+    flat_targets = [tok for seq in encoded for tok in seq]
+    targets = torch.tensor(flat_targets, dtype=torch.long, device=device)
+    target_lengths = torch.tensor([len(seq) for seq in encoded], dtype=torch.long, device=device)
+
     return {
-        "spec": spec,
+        "specs": specs,
+        "token_lengths": token_lengths,
         "targets": targets,
-        "text": meta["text"],
-        "meta": meta,
+        "target_lengths": target_lengths,
+        "texts": clean_texts,
+        "metas": metas,
+        "audio_sec": audio_sec,
     }
 
 
-class OnlineMorseDataset(IterableDataset):
-    """Infinite on-the-fly Morse generator dataset (zero audio stored on disk)."""
+def compute_ctc_and_dead_air_loss(
+    logits: torch.Tensor,
+    tok_lens: torch.Tensor,
+    targets: torch.Tensor,
+    tgt_lens: torch.Tensor,
+    ctc_loss_fn: nn.CTCLoss,
+) -> torch.Tensor:
+    """
+    Computes exact CTC loss for active Morse clips and masked <blank> negative
+    log-likelihood for pure dead-air clips (target_length == 0).
+    Avoids cuDNN CTCLoss crashes or silent zero_infinity drops on empty targets.
+    """
+    B = logits.size(0)
+    log_probs = logits.float().log_softmax(dim=-1)  # (B, T, V)
 
-    def __init__(
-        self,
-        stage: CurriculumStage,
-        frontend_cfg: FrontendConfig,
-        samples_per_epoch: int,
-        base_seed: int,
-    ):
-        super().__init__()
-        self.stage = stage
-        self.frontend_cfg = frontend_cfg
-        self.samples_per_epoch = samples_per_epoch
-        self.base_seed = base_seed
+    non_empty = tgt_lens > 0
+    n_non_empty = int(non_empty.sum().item())
+    n_empty = B - n_non_empty
 
-    def __iter__(self):
-        worker_info = get_worker_info()
-        if worker_info is None:
-            worker_id = 0
-            n_workers = 1
-        else:
-            worker_id = worker_info.id
-            n_workers = worker_info.num_workers
+    if n_non_empty == B:
+        return ctc_loss_fn(log_probs.transpose(0, 1), targets, tok_lens, tgt_lens)
 
-        count = math.ceil(self.samples_per_epoch / n_workers)
-        rng = np.random.default_rng(self.base_seed + worker_id * 1_000_003)
-        frontend = CausalSpectrogramFrontend(self.frontend_cfg)
+    loss_parts: List[torch.Tensor] = []
 
-        for _ in range(count):
-            yield synthesize_one_item(self.stage, frontend, rng)
+    if n_non_empty > 0:
+        ctc_loss = ctc_loss_fn(
+            log_probs[non_empty].transpose(0, 1),
+            targets,
+            tok_lens[non_empty],
+            tgt_lens[non_empty],
+        )
+        loss_parts.append(ctc_loss * (n_non_empty / B))
+
+    if n_empty > 0:
+        empty = ~non_empty
+        blank_lp = log_probs[empty, :, BLANK_ID]  # (K, T)
+        t_idx = torch.arange(log_probs.size(1), device=logits.device).unsqueeze(0)
+        valid_mask = (t_idx < tok_lens[empty].unsqueeze(1)).float()
+        dead_loss = (-(blank_lp * valid_mask).sum(dim=1) / tok_lens[empty].clamp(min=1).float()).mean()
+        loss_parts.append(dead_loss * (n_empty / B))
+
+    return loss_parts[0] if len(loss_parts) == 1 else (loss_parts[0] + loss_parts[1])
 
 
-def collate_morse_batch(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Right-pads spectrograms to even T_mel and concatenates CTC targets."""
-    max_mel = max(item["spec"].size(-1) for item in batch)
-    if max_mel % 2 == 1:
+def build_fixed_validation_set(
+    frontend: CausalSpectrogramFrontend,
+    n_samples: int,
+    device: torch.device,
+    seed: int = 2026,
+) -> List[Dict[str, Any]]:
+    """
+    Creates a fixed, reproducible validation suite split evenly across all 5
+    curriculum buckets: Easy / Med / Hard / Dead Air & Pauses / Arbitrary Random.
+    """
+    rng = np.random.default_rng(seed)
+    buckets = [
+        ("easy", CURRICULUM_STAGES[0]),
+        ("med", CURRICULUM_STAGES[1]),
+        ("hard", CURRICULUM_STAGES[2]),
+        ("dead", CURRICULUM_STAGES[3]),
+        ("rand", CURRICULUM_STAGES[4]),
+    ]
+    per_bucket = max(1, n_samples // len(buckets))
+    remainder = max(0, n_samples - per_bucket * len(buckets))
+
+    val_items: List[Dict[str, Any]] = []
+    for b_idx, (bucket_name, stage) in enumerate(buckets):
+        count = per_bucket + (1 if b_idx < remainder else 0)
+        val_stage = stage
+        if bucket_name == "dead":
+            val_stage = CurriculumStage(
+                **{
+                    **asdict(stage),
+                    "p_dead_air": 0.25,
+                    "long_pause_prob": 0.35,
+                }
+            )
+        elif bucket_name == "rand":
+            val_stage = CurriculumStage(
+                **{
+                    **asdict(stage),
+                    "p_dead_air": 0.15,
+                    "long_pause_prob": 0.30,
+                }
+            )
+
+        batch = generate_gpu_batch(
+            stage=val_stage,
+            batch_size=count,
+            frontend=frontend,
+            rng=rng,
+            device=device,
+            return_meta=True,
+        )
+        specs_cpu = batch["specs"].cpu()
+        tok_lens_cpu = batch["token_lengths"].cpu()
+        assert batch["metas"] is not None
+
+        for i in range(count):
+            t_mel = int(tok_lens_cpu[i].item()) * 2
+            spec_i = specs_cpu[i, :, :, :t_mel].clone()
+            text_i = batch["texts"][i]
+            val_items.append(
+                {
+                    "spec": spec_i,
+                    "targets": torch.tensor(encode_text(text_i), dtype=torch.long),
+                    "text": text_i,
+                    "meta": batch["metas"][i],
+                    "bucket": bucket_name,
+                }
+            )
+    return val_items
+
+
+def collate_val_items(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Pads a slice of pre-built CPU validation items into one batch."""
+    max_mel = max(item["spec"].size(-1) for item in items)
+    if max_mel < 2:
+        max_mel = 2
+    elif max_mel % 2 == 1:
         max_mel += 1
 
-    n_freq = batch[0]["spec"].size(1)
-    B = len(batch)
+    n_freq = items[0]["spec"].size(1)
+    B = len(items)
     specs = torch.zeros((B, 1, n_freq, max_mel), dtype=torch.float32)
     token_lengths = torch.zeros(B, dtype=torch.long)
     target_lengths = torch.zeros(B, dtype=torch.long)
     targets_list: List[torch.Tensor] = []
-    texts: List[str] = []
-    metas: List[Dict[str, Any]] = []
-    total_audio_sec = 0.0
 
-    for i, item in enumerate(batch):
+    for i, item in enumerate(items):
         t_mel = item["spec"].size(-1)
         specs[i, :, :, :t_mel] = item["spec"]
-        token_lengths[i] = t_mel // 2  # 2x time downsampling in CausalCNNStem
+        token_lengths[i] = max(1, t_mel // 2)
         targets_list.append(item["targets"])
         target_lengths[i] = item["targets"].numel()
-        texts.append(item["text"])
-        metas.append(item["meta"])
-        total_audio_sec += float(item["meta"]["duration_sec"])
 
     return {
         "specs": specs,
         "token_lengths": token_lengths,
         "targets": torch.cat(targets_list, dim=0),
         "target_lengths": target_lengths,
-        "texts": texts,
-        "metas": metas,
-        "audio_sec": total_audio_sec,
     }
-
-
-def build_fixed_validation_set(
-    frontend_cfg: FrontendConfig,
-    n_samples: int,
-    seed: int = 2026,
-) -> List[Dict[str, Any]]:
-    """
-    Creates a fixed, reproducible validation suite split evenly across
-    Easy / Medium / Hard curriculum buckets so epoch metrics stay apples-to-apples.
-    """
-    frontend = CausalSpectrogramFrontend(frontend_cfg)
-    rng = np.random.default_rng(seed)
-    buckets = [("easy", CURRICULUM_STAGES[0]), ("med", CURRICULUM_STAGES[1]), ("hard", CURRICULUM_STAGES[2])]
-    val_items: List[Dict[str, Any]] = []
-    for idx in range(n_samples):
-        bucket_name, stage = buckets[idx % len(buckets)]
-        item = synthesize_one_item(stage, frontend, rng)
-        item["bucket"] = bucket_name
-        val_items.append(item)
-    return val_items
 
 
 # ===========================================================================
@@ -796,24 +1025,23 @@ def evaluate_validation(
 ) -> Dict[str, Any]:
     model.eval()
     total_loss = 0.0
-    total_batches = 0
-    bucket_cers: Dict[str, List[float]] = {"easy": [], "med": [], "hard": []}
+    total_samples = 0
+    bucket_cers: Dict[str, List[float]] = {"easy": [], "med": [], "hard": [], "dead": [], "rand": []}
     all_cers: List[float] = []
     examples: Dict[str, Tuple[str, str, float, Dict[str, Any]]] = {}
 
     for start in range(0, len(val_items), batch_size):
         slice_items = val_items[start : start + batch_size]
-        batch = collate_morse_batch(slice_items)
+        batch = collate_val_items(slice_items)
         specs = batch["specs"].to(device)
         tok_lens = batch["token_lengths"].to(device)
         targets = batch["targets"].to(device)
         tgt_lens = batch["target_lengths"].to(device)
 
         logits = model(specs, valid_lengths=tok_lens)
-        log_probs = logits.float().log_softmax(dim=-1).transpose(0, 1)  # (T, B, V)
-        loss = ctc_loss_fn(log_probs, targets, tok_lens, tgt_lens)
-        total_loss += float(loss.item())
-        total_batches += 1
+        loss = compute_ctc_and_dead_air_loss(logits, tok_lens, targets, tgt_lens, ctc_loss_fn)
+        total_loss += float(loss.item()) * len(slice_items)
+        total_samples += len(slice_items)
 
         logits_cpu = logits.cpu()
         for i, item in enumerate(slice_items):
@@ -823,15 +1051,20 @@ def evaluate_validation(
             bucket = item["bucket"]
             all_cers.append(cer)
             bucket_cers[bucket].append(cer)
+
             if bucket not in examples:
+                examples[bucket] = (ref, pred, cer, item["meta"])
+            elif bucket in ("dead", "rand") and ("\n" not in examples[bucket][0]) and ("\n" in ref):
                 examples[bucket] = (ref, pred, cer, item["meta"])
 
     return {
-        "loss": total_loss / max(1, total_batches),
+        "loss": total_loss / max(1, total_samples),
         "cer": float(np.mean(all_cers)) if all_cers else 1.0,
         "easy_cer": float(np.mean(bucket_cers["easy"])) if bucket_cers["easy"] else 1.0,
         "med_cer": float(np.mean(bucket_cers["med"])) if bucket_cers["med"] else 1.0,
         "hard_cer": float(np.mean(bucket_cers["hard"])) if bucket_cers["hard"] else 1.0,
+        "dead_cer": float(np.mean(bucket_cers["dead"])) if bucket_cers["dead"] else 1.0,
+        "rand_cer": float(np.mean(bucket_cers["rand"])) if bucket_cers["rand"] else 1.0,
         "examples": examples,
     }
 
@@ -840,20 +1073,28 @@ def save_checkpoint(
     path: str,
     model: StreamingMorseTransformer,
     optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    scaler: torch.amp.GradScaler,
     model_cfg: ModelConfig,
     fe_cfg: FrontendConfig,
     epoch: int,
     best_cer: float,
+    best_val_loss: float,
+    sched_steps: int,
 ) -> None:
     torch.save(
         {
             "model_state": model.state_dict(),
             "optimizer_state": optimizer.state_dict(),
+            "scheduler_state": scheduler.state_dict(),
+            "scaler_state": scaler.state_dict(),
             "model_cfg": asdict(model_cfg),
             "frontend_cfg": asdict(fe_cfg),
             "vocab": VOCAB,
             "epoch": epoch,
             "best_cer": best_cer,
+            "best_val_loss": best_val_loss,
+            "sched_steps": sched_steps,
         },
         path,
     )
@@ -864,6 +1105,7 @@ def run_training(args: argparse.Namespace, logger: logging.Logger) -> None:
     use_amp = device.type == "cuda"
 
     fe_cfg = FrontendConfig()
+    frontend = CausalSpectrogramFrontend(fe_cfg).to(device)
     model_cfg = ModelConfig(
         n_freq=fe_cfg.n_freq,
         vocab_size=len(VOCAB),
@@ -891,38 +1133,55 @@ def run_training(args: argparse.Namespace, logger: logging.Logger) -> None:
 
     start_epoch = 1
     best_cer = float("inf")
+    best_val_loss = float("inf")
+    sched_steps = 0
 
     if args.resume and os.path.exists(args.checkpoint):
         ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+        ckpt_vocab = ckpt.get("vocab", [])
+        if len(ckpt_vocab) != len(VOCAB):
+            raise ValueError(
+                f"Checkpoint vocab size ({len(ckpt_vocab)}) does not match current vocab ({len(VOCAB)} with '\\n'). "
+                f"Start a fresh run (without --resume) or save to a new --checkpoint path."
+            )
         model.load_state_dict(ckpt["model_state"])
         optimizer.load_state_dict(ckpt["optimizer_state"])
+        if "scheduler_state" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state"])
+        if "scaler_state" in ckpt:
+            scaler.load_state_dict(ckpt["scaler_state"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         best_cer = float(ckpt.get("best_cer", float("inf")))
-        logger.info(f"Resumed checkpoint '{args.checkpoint}' from epoch {start_epoch - 1} (best CER: {best_cer:.2%})")
+        best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        sched_steps = int(ckpt.get("sched_steps", (start_epoch - 1) * args.steps_per_epoch))
+        logger.info(
+            f"Resumed checkpoint '{args.checkpoint}' from epoch {start_epoch - 1} "
+            f"(best CER: {best_cer:.2%}, best val loss: {best_val_loss:.3f})"
+        )
 
     n_params = sum(p.numel() for p in model.parameters())
     chunk_ms = model_cfg.chunk_size * 2 * fe_cfg.hop_ms
     ctx_sec = (model_cfg.chunk_size * model_cfg.left_chunks * 2 * fe_cfg.hop_ms) / 1000.0
 
-    log_banner(logger, "STREAMING MORSE TRANSFORMER — GENERATOR TRAINING")
+    log_banner(logger, "STREAMING MORSE TRANSFORMER — GPU GENERATOR TRAINING")
     log_kv_table(
         logger,
         [
             ("Device", f"{device} (AMP: {'ON' if use_amp else 'OFF'})"),
+            ("Audio Synthesis", f"Direct batched on {device.type.upper()} (zero DataLoader overhead)"),
             ("Parameters", f"{n_params:,}"),
-            ("Vocab Size", f"{len(VOCAB)} tokens (blank + space + {len(MORSE_CODE)} symbols)"),
+            ("Vocab Size", f"{len(VOCAB)} tokens (blank + space + newline + {len(MORSE_CODE)} symbols)"),
             ("Audio Front-End", f"{fe_cfg.sample_rate} Hz | FFT={fe_cfg.n_fft} | Hop={fe_cfg.hop_ms:.1f} ms | {fe_cfg.n_freq} bins (250–1250 Hz)"),
             ("Streaming Window", f"Chunk={model_cfg.chunk_size} tok ({chunk_ms:.0f} ms) | Left Cache={model_cfg.left_chunks} chunks ({ctx_sec:.2f} s)"),
             ("Schedule", f"{args.epochs} epochs x {args.steps_per_epoch} steps (batch={args.batch_size}, total={total_steps:,} steps)"),
-            ("Curriculum", "ON (3-phase difficulty ramp)" if args.curriculum else "OFF (Hard Mode from Epoch 1)"),
-            ("DataLoader Workers", args.num_workers),
+            ("Curriculum", "ON (5-phase ramp incl. Dead Air & Arbitrary Random)" if args.curriculum else "OFF (Phase 5 Arbitrary Random from Epoch 1)"),
             ("Checkpoint Path", args.checkpoint),
         ],
     )
 
-    logger.info(f"Building fixed validation suite ({args.val_samples} deterministic samples across easy/med/hard)...")
+    logger.info(f"Building fixed validation suite ({args.val_samples} deterministic samples across easy/med/hard/dead/rand)...")
     t_val_build = time.perf_counter()
-    val_items = build_fixed_validation_set(fe_cfg, n_samples=args.val_samples, seed=2026)
+    val_items = build_fixed_validation_set(frontend, n_samples=args.val_samples, device=device, seed=2026)
     logger.info(f"Validation suite ready in {time.perf_counter() - t_val_build:.2f}s.")
 
     prev_stage_name: Optional[str] = None
@@ -936,73 +1195,86 @@ def run_training(args: argparse.Namespace, logger: logging.Logger) -> None:
             log_kv_table(
                 logger,
                 [
+                    ("Text Mode", "100% Arbitrary Random (0% ham bias)" if stage.text_mode == "pure_random" else "Mixed (random groups + callsigns + ham words)"),
                     ("WPM Range", f"{stage.wpm_range[0]:.0f} – {stage.wpm_range[1]:.0f} WPM"),
                     ("Pitch Range", f"{stage.pitch_range[0]:.0f} – {stage.pitch_range[1]:.0f} Hz"),
                     ("SNR Range", f"{stage.snr_range[0]:+.1f} to {stage.snr_range[1]:+.1f} dB"),
                     ("Noise Types", ", ".join(stage.noise_types)),
-                    ("Speed Dev / Drift", f"{stage.p_speed_dev:.0%} / {stage.p_drift:.0%}"),
+                    ("Speed Dev / Drift / FW", f"{stage.p_speed_dev:.0%} / {stage.p_drift:.0%} / {stage.p_farnsworth:.0%}"),
+                    (
+                        "Long Pauses / Dead Air",
+                        f"Pause prob {stage.long_pause_prob:.0%} ({stage.long_pause_sec[0]:.1f}–{stage.long_pause_sec[1]:.1f}s -> '\\n') | "
+                        f"Pad {stage.pad_sec[0]:.2f}–{stage.pad_sec[1]:.2f}s | Pure dead air {stage.p_dead_air:.0%}",
+                    ),
                 ],
             )
             prev_stage_name = stage.name
 
-        dataset = OnlineMorseDataset(
-            stage=stage,
-            frontend_cfg=fe_cfg,
-            samples_per_epoch=args.steps_per_epoch * args.batch_size,
-            base_seed=epoch * 100_000 + args.seed,
-        )
-        loader = DataLoader(
-            dataset,
-            batch_size=args.batch_size,
-            num_workers=args.num_workers,
-            collate_fn=collate_morse_batch,
-            pin_memory=(device.type == "cuda"),
-        )
+        epoch_rng = np.random.default_rng(epoch * 100_000 + args.seed)
 
         model.train()
         epoch_t0 = time.perf_counter()
         window_t0 = epoch_t0
         window_loss = 0.0
         window_grad = 0.0
+        window_finite_grads = 0
+        window_skipped = 0
         window_audio_sec = 0.0
         window_steps = 0
 
-        for step_in_epoch, batch in enumerate(loader, start=1):
-            if step_in_epoch > args.steps_per_epoch:
-                break
+        for step_in_epoch in range(1, args.steps_per_epoch + 1):
+            batch = generate_gpu_batch(
+                stage=stage,
+                batch_size=args.batch_size,
+                frontend=frontend,
+                rng=epoch_rng,
+                device=device,
+                return_meta=False,
+            )
 
-            specs = batch["specs"].to(device, non_blocking=True)
-            tok_lens = batch["token_lengths"].to(device, non_blocking=True)
-            targets = batch["targets"].to(device, non_blocking=True)
-            tgt_lens = batch["target_lengths"].to(device, non_blocking=True)
+            specs = batch["specs"]
+            tok_lens = batch["token_lengths"]
+            targets = batch["targets"]
+            tgt_lens = batch["target_lengths"]
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 logits = model(specs, valid_lengths=tok_lens)
-                log_probs = logits.float().log_softmax(dim=-1).transpose(0, 1)
-                loss = ctc_loss_fn(log_probs, targets, tok_lens, tgt_lens)
+                loss = compute_ctc_and_dead_air_loss(logits, tok_lens, targets, tgt_lens, ctc_loss_fn)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0))
+
+            scale_before = scaler.get_scale() if use_amp else 1.0
             scaler.step(optimizer)
             scaler.update()
-            scheduler.step()
+
+            # Only advance LR scheduler when optimizer actually stepped (fixes PyTorch AMP warning)
+            step_skipped = use_amp and (scaler.get_scale() < scale_before)
+            if not step_skipped and sched_steps < total_steps:
+                scheduler.step()
+                sched_steps += 1
+            elif step_skipped:
+                window_skipped += 1
 
             global_step += 1
             window_loss += float(loss.item())
-            window_grad += grad_norm
+            if math.isfinite(grad_norm):
+                window_grad += grad_norm
+                window_finite_grads += 1
             window_audio_sec += float(batch["audio_sec"])
             window_steps += 1
 
             if step_in_epoch % args.log_every == 0 or step_in_epoch == args.steps_per_epoch:
                 dt = max(1e-6, time.perf_counter() - window_t0)
                 avg_loss = window_loss / window_steps
-                avg_grad = window_grad / window_steps
+                avg_grad = (window_grad / window_finite_grads) if window_finite_grads > 0 else float("nan")
                 audio_rate = window_audio_sec / dt
                 lr_now = scheduler.get_last_lr()[0]
                 elapsed = time.perf_counter() - train_start_time
                 eta_sec = (elapsed / max(1, global_step)) * max(0, total_steps - global_step)
+                skip_note = f" │ Skipped {window_skipped}" if window_skipped > 0 else ""
 
                 logger.info(
                     f"Epoch {epoch:02d}/{args.epochs:02d} │ "
@@ -1010,12 +1282,14 @@ def run_training(args: argparse.Namespace, logger: logging.Logger) -> None:
                     f"Loss {avg_loss:6.3f} │ "
                     f"Grad {avg_grad:5.2f} │ "
                     f"LR {lr_now:.2e} │ "
-                    f"Audio {audio_rate:6.1f} s/s │ "
-                    f"ETA {eta_sec/60:4.1f}m"
+                    f"Audio {audio_rate:7.1f} s/s │ "
+                    f"ETA {eta_sec/60:4.1f}m{skip_note}"
                 )
                 window_t0 = time.perf_counter()
                 window_loss = 0.0
                 window_grad = 0.0
+                window_finite_grads = 0
+                window_skipped = 0
                 window_audio_sec = 0.0
                 window_steps = 0
 
@@ -1030,28 +1304,43 @@ def run_training(args: argparse.Namespace, logger: logging.Logger) -> None:
             f"EPOCH {epoch:02d} SUMMARY ({ep_dt:.1f}s train, {val_dt:.1f}s val) │ "
             f"Val Loss: {metrics['loss']:.3f} │ "
             f"Overall CER: {metrics['cer']:.2%} "
-            f"[Easy {metrics['easy_cer']:.2%} | Med {metrics['med_cer']:.2%} | Hard {metrics['hard_cer']:.2%}]"
+            f"[Easy {metrics['easy_cer']:.2%} | Med {metrics['med_cer']:.2%} | "
+            f"Hard {metrics['hard_cer']:.2%} | Dead {metrics['dead_cer']:.2%} | Rand {metrics['rand_cer']:.2%}]"
         )
 
-        for bucket_key in ("easy", "med", "hard"):
+        for bucket_key in ("easy", "med", "hard", "dead", "rand"):
             if bucket_key in metrics["examples"]:
                 ref, pred, cer, m = metrics["examples"][bucket_key]
                 snr_str = "clean" if m["snr_db"] is None else f"{m['snr_db']:+.1f}dB"
+                lp_str = f" | {m['num_long_pauses']}p" if m.get("num_long_pauses", 0) > 0 else ""
                 logger.info(
                     f"  [{bucket_key.upper():<4}] {m['wpm_target']:4.1f} WPM | {m['pitch_hz']:6.1f} Hz | "
-                    f"{m['noise_type']:<7} ({snr_str}) | CER={cer:.1%}"
+                    f"{m['noise_type']:<7} ({snr_str}{lp_str}) | CER={cer:.1%}"
                 )
-                logger.info(f"         TGT: {ref}")
-                logger.info(f"         PRD: {pred}")
+                logger.info(f"         TGT: {format_inline_text(ref)}")
+                logger.info(f"         PRD: {format_inline_text(pred)}")
 
-        # Always save latest, and update best checkpoint when overall CER improves
-        last_path = os.path.splitext(args.checkpoint)[0] + "_last.pt"
-        save_checkpoint(last_path, model, optimizer, model_cfg, fe_cfg, epoch, best_cer)
-
-        if metrics["cer"] < best_cer:
+        # Always save latest; update best on lower CER, or tied CER with lower val loss
+        improved = (metrics["cer"] < best_cer - 1e-6) or (
+            abs(metrics["cer"] - best_cer) <= 1e-6 and metrics["loss"] < best_val_loss
+        )
+        if improved:
             best_cer = metrics["cer"]
-            save_checkpoint(args.checkpoint, model, optimizer, model_cfg, fe_cfg, epoch, best_cer)
-            logger.info(f"  ★ New best checkpoint saved -> '{args.checkpoint}' (CER: {best_cer:.2%})")
+            best_val_loss = metrics["loss"]
+            save_checkpoint(
+                args.checkpoint, model, optimizer, scheduler, scaler,
+                model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
+            )
+            logger.info(
+                f"  ★ New best checkpoint saved -> '{args.checkpoint}' "
+                f"(CER: {best_cer:.2%}, Val Loss: {best_val_loss:.3f})"
+            )
+
+        last_path = os.path.splitext(args.checkpoint)[0] + "_last.pt"
+        save_checkpoint(
+            last_path, model, optimizer, scheduler, scaler,
+            model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
+        )
         logger.info("─" * 78)
 
     total_min = (time.perf_counter() - train_start_time) / 60.0
@@ -1076,7 +1365,6 @@ def load_wav_mono_float32(wav_path: str) -> Tuple[np.ndarray, Dict[str, Any]]:
         audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
     elif sampwidth == 3:
         raw_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
-        # Sign-extend 24-bit little-endian integer into int32
         padded = np.zeros((raw_u8.shape[0], 4), dtype=np.uint8)
         padded[:, 1:4] = raw_u8
         audio = padded.view(np.int32).reshape(-1).astype(np.float32) / float(2**31)
@@ -1099,10 +1387,7 @@ def load_wav_mono_float32(wav_path: str) -> Tuple[np.ndarray, Dict[str, Any]]:
 
 
 def resample_audio_fft(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
-    """
-    Anti-aliased FFT block resampler (pure NumPy, zero external dependencies).
-    Processes in 10-second blocks so even hour-long WAV files stay lightweight in RAM.
-    """
+    """Anti-aliased FFT block resampler (pure NumPy, zero external dependencies)."""
     if orig_sr == target_sr or len(audio) == 0:
         return audio
 
@@ -1136,6 +1421,8 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
 
     model_cfg = ModelConfig(**ckpt["model_cfg"])
     fe_cfg = FrontendConfig(**ckpt["frontend_cfg"])
+    ckpt_vocab: List[str] = ckpt.get("vocab", VOCAB)
+    ckpt_id_to_char = {idx: ch for idx, ch in enumerate(ckpt_vocab)}
 
     model = StreamingMorseTransformer(**asdict(model_cfg)).to(device).eval()
     model.load_state_dict(ckpt["model_state"])
@@ -1149,12 +1436,11 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
         resampled_note = f"yes ({wav_info['orig_sr']} Hz -> {fe_cfg.sample_rate} Hz)"
     load_ms = (time.perf_counter() - t_load0) * 1000.0
 
-    # Gentle level normalization (matches generator scale)
     peak = float(np.percentile(np.abs(audio), 99.5)) if len(audio) > 0 else 0.0
     if peak > 1e-6:
         audio = np.clip(audio * (0.85 / peak), -1.0, 1.0).astype(np.float32)
 
-    chunk_mel = model_cfg.chunk_size * 2  # 2x time downsampling in stem
+    chunk_mel = model_cfg.chunk_size * 2
     chunk_samples = chunk_mel * fe_cfg.hop_length
     overlap_samples = fe_cfg.n_fft - fe_cfg.hop_length
     chunk_audio_ms = chunk_mel * fe_cfg.hop_ms
@@ -1166,22 +1452,20 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
             ("Input WAV", args.decode_wav),
             ("WAV Format", f"{wav_info['channels']}ch | {wav_info['bit_depth']}-bit PCM | {wav_info['orig_sr']} Hz | {wav_info['duration_sec']:.2f}s"),
             ("Resampled", f"{resampled_note} (loaded in {load_ms:.1f} ms)"),
-            ("Checkpoint", f"{args.checkpoint} (epoch {ckpt.get('epoch', '?')}, val CER {ckpt.get('best_cer', float('nan')):.2%})"),
+            ("Checkpoint", f"{args.checkpoint} (epoch {ckpt.get('epoch', '?')}, vocab {len(ckpt_vocab)}, val CER {ckpt.get('best_cer', float('nan')):.2%})"),
             ("Device", f"{device} | Chunk={chunk_mel} frames ({chunk_audio_ms:.0f} ms audio/step)"),
         ],
     )
 
     state = model.init_state()
-    decoder = StreamingCTCDecoder()
+    decoder = StreamingCTCDecoder(id_to_char=ckpt_id_to_char)
 
-    # Stream audio in constant-memory blocks with exact STFT overlap
     n_samples = len(audio)
     pos = 0
     chunk_idx = 0
     latencies_ms: List[float] = []
     decode_t0 = time.perf_counter()
 
-    # Pad tail so final STFT frame covers the very end of the recording
     if n_samples < fe_cfg.n_fft:
         audio = np.pad(audio, (0, fe_cfg.n_fft - n_samples))
         n_samples = len(audio)
@@ -1196,15 +1480,13 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
                 break
 
         t0 = time.perf_counter()
-        spec = frontend(torch.from_numpy(seg).to(device)).unsqueeze(0)  # (1, 1, 65, T_mel)
+        spec = frontend(torch.from_numpy(seg).to(device)).unsqueeze(0)
 
-        # Ensure even frame count >= 2 for CausalCNNStem stride=(2,2)
         if spec.size(-1) < 2:
             spec = F.pad(spec, (0, 2 - spec.size(-1)))
         elif spec.size(-1) % 2 == 1:
             spec = F.pad(spec, (0, 1))
 
-        # Trim to exact chunk_mel unless this is the final partial chunk
         if spec.size(-1) > chunk_mel:
             spec = spec[:, :, :, :chunk_mel]
 
@@ -1230,7 +1512,11 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
     result_text = decoder.full_text.strip()
 
     log_banner(logger, "DECODED TRANSCRIPT")
-    logger.info(f"  {result_text if result_text else '<empty / no Morse detected>'}")
+    if result_text:
+        for line in result_text.split("\n"):
+            logger.info(f"  {line}")
+    else:
+        logger.info("  <empty / no Morse detected>")
     logger.info("─" * 78)
     log_kv_table(
         logger,
@@ -1287,6 +1573,7 @@ def run_verify(args: argparse.Namespace, logger: logging.Logger) -> None:
         logger,
         [
             ("Model Parameters", f"{n_params:,}"),
+            ("Vocab Size", f"{len(VOCAB)} tokens"),
             ("Max |offline - online| Diff", f"{max_diff:.2e}"),
             ("Mean CPU Chunk Latency", f"{sum(timings_ms)/len(timings_ms):.2f} ms (for {chunk_mel * 12} ms audio)"),
             ("Status", "PASS ✓" if max_diff < 1e-4 else "FAIL ✗"),
@@ -1306,10 +1593,10 @@ def resolve_device(choice: str) -> torch.device:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Streaming Morse Code Transformer — On-the-Fly Trainer & Arbitrary-Length WAV Decoder"
+        description="Streaming Morse Code Transformer — GPU On-the-Fly Trainer & Streaming WAV Decoder"
     )
     mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--train", action="store_true", help="Train on GPU/CPU using on-the-fly morse_gen samples.")
+    mode.add_argument("--train", action="store_true", help="Train on GPU/CPU using batched GPU morse_gen synthesis.")
     mode.add_argument("--decode-wav", type=str, metavar="PATH", help="Decode any length WAV file via streaming inference.")
     mode.add_argument("--verify", action="store_true", help="Run offline-vs-online parity test and CPU latency check.")
 
@@ -1319,13 +1606,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto", help="Execution device.")
 
     # Training hyperparameters
-    p.add_argument("--epochs", type=int, default=30, help="Number of training epochs.")
-    p.add_argument("--steps-per-epoch", type=int, default=300, help="Gradient steps per epoch.")
-    p.add_argument("--batch-size", type=int, default=24, help="Batch size.")
+    p.add_argument("--epochs", type=int, default=50, help="Number of training epochs.")
+    p.add_argument("--steps-per-epoch", type=int, default=400, help="Gradient steps per epoch.")
+    p.add_argument("--batch-size", type=int, default=32, help="Batch size.")
     p.add_argument("--lr", type=float, default=2e-3, help="Peak OneCycle learning rate.")
-    p.add_argument("--num-workers", type=int, default=4, help="CPU worker processes for on-the-fly audio generation.")
-    p.add_argument("--val-samples", type=int, default=60, help="Fixed validation samples (split easy/med/hard).")
-    p.add_argument("--no-curriculum", dest="curriculum", action="store_false", help="Disable 3-phase curriculum warmup.")
+    p.add_argument("--num-workers", type=int, default=0, help="Unused (synthesis runs directly on GPU); kept for CLI compatibility.")
+    p.add_argument("--val-samples", type=int, default=100, help="Fixed validation samples (split easy/med/hard/dead/rand).")
+    p.add_argument("--no-curriculum", dest="curriculum", action="store_false", help="Disable 5-phase curriculum (start on Phase 5).")
     p.set_defaults(curriculum=True)
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
 
