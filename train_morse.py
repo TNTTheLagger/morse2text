@@ -16,7 +16,34 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import contextlib
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+try:
+    from torch.nn.attention import SDPBackend as _SDPBackend
+    from torch.nn.attention import sdpa_kernel as _sdpa_kernel
+
+    _CUDNN_FIRST_BACKENDS = [
+        _SDPBackend.CUDNN_ATTENTION,
+        _SDPBackend.EFFICIENT_ATTENTION,
+        _SDPBackend.MATH,
+    ]
+    try:
+        with _sdpa_kernel(_CUDNN_FIRST_BACKENDS, set_priority=True):
+            pass
+        _SDPA_SUPPORTS_PRIORITY = True
+    except TypeError:
+        _SDPA_SUPPORTS_PRIORITY = False
+except Exception:
+    _sdpa_kernel = None
+    _CUDNN_FIRST_BACKENDS = None
+    _SDPA_SUPPORTS_PRIORITY = False
+
+
+def _sdpa_cudnn_context(is_cuda: bool):
+    if is_cuda and _sdpa_kernel is not None and _SDPA_SUPPORTS_PRIORITY:
+        return _sdpa_kernel(_CUDNN_FIRST_BACKENDS, set_priority=True)
+    return contextlib.nullcontext()
 
 from morse_gen import MORSE_CODE, generate_morse_batch
 
@@ -429,7 +456,7 @@ class CausalSpectrogramFrontend(nn.Module):
 
     @torch.no_grad()
     def forward_batch(
-        self, audio_batch: torch.Tensor, lengths: torch.Tensor
+        self, audio_batch: torch.Tensor, lengths: torch.Tensor, align_tokens: int = 8
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         specs = self.forward(audio_batch)
 
@@ -439,11 +466,16 @@ class CausalSpectrogramFrontend(nn.Module):
             torch.ones_like(lengths),
         )
 
+        # Pad mel width to a multiple of (2 * align_tokens) so T_tok is quantized to align_tokens.
+        # In training (align_tokens=64), this collapses ~60 unseen T shapes into ~8 fixed buckets,
+        # eliminating per-T cuDNN plan compilation penalties and 4GB VRAM allocator fragmentation.
+        mel_align = max(2, int(align_tokens) * 2)
         t_mel = specs.size(-1)
-        if t_mel < 2:
-            specs = F.pad(specs, (0, 2 - t_mel))
-        elif t_mel % 2 == 1:
-            specs = F.pad(specs, (0, 1))
+        rem = t_mel % mel_align
+        if t_mel < mel_align:
+            specs = F.pad(specs, (0, mel_align - t_mel))
+        elif rem != 0:
+            specs = F.pad(specs, (0, mel_align - rem))
 
         frame_idx = torch.arange(specs.size(-1), device=specs.device).unsqueeze(0)
         valid_frames = (frame_idx < mel_lens.unsqueeze(1))[:, None, None, :]
@@ -472,16 +504,26 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("cos_table", freqs.cos(), persistent=False)
         self.register_buffer("sin_table", freqs.sin(), persistent=False)
 
-    def apply(self, x: torch.Tensor, start_pos: int) -> torch.Tensor:
-        T = x.size(2)
-        needed = start_pos + T
+    def get_cos_sin(
+        self, start_pos: int, seq_len: int, dtype: torch.dtype
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        needed = start_pos + seq_len
         if needed > self.cos_table.size(0):
             self._build_cache(max(needed, self.cos_table.size(0) * 2))
+        cos = self.cos_table[start_pos:needed].to(dtype)[None, None, :, :]
+        sin = self.sin_table[start_pos:needed].to(dtype)[None, None, :, :]
+        return cos, sin
 
-        cos = self.cos_table[start_pos:needed].to(x.dtype)[None, None, :, :]
-        sin = self.sin_table[start_pos:needed].to(x.dtype)[None, None, :, :]
+    @staticmethod
+    def apply_with_cos_sin(
+        x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
         x1, x2 = x.chunk(2, dim=-1)
         return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+
+    def apply(self, x: torch.Tensor, start_pos: int) -> torch.Tensor:
+        cos, sin = self.get_cos_sin(start_pos, x.size(2), x.dtype)
+        return self.apply_with_cos_sin(x, cos, sin)
 
 
 # ===========================================================================
@@ -499,6 +541,7 @@ class CausalCNNStem(nn.Module):
         f2 = (f1 + 2 - 3) // 2 + 1
         self.proj = nn.Linear(channels * f2, d_model)
 
+    @torch.compiler.disable
     def forward(
         self,
         x: torch.Tensor,
@@ -557,12 +600,20 @@ class ChunkedSelfAttention(nn.Module):
             rope: RotaryEmbedding,
             valid_lengths: Optional[torch.Tensor] = None,
             attn_mask: Optional[torch.Tensor] = None,
+            rope_cos: Optional[torch.Tensor] = None,
+            rope_sin: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, D = x.shape
-        q, k, v = self.qkv(x).chunk(3, dim=-1)
-        q = rope.apply(self._split_heads(q), start_pos=0)
-        k = rope.apply(self._split_heads(k), start_pos=0)
-        v = self._split_heads(v)
+        qkv = self.qkv(x).view(B, T, 3, self.n_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        if rope_cos is not None and rope_sin is not None:
+            cos = rope_cos if rope_cos.dtype == q.dtype else rope_cos.to(q.dtype)
+            sin = rope_sin if rope_sin.dtype == q.dtype else rope_sin.to(q.dtype)
+            q = RotaryEmbedding.apply_with_cos_sin(q, cos, sin)
+            k = RotaryEmbedding.apply_with_cos_sin(k, cos, sin)
+        else:
+            q = rope.apply(q, start_pos=0)
+            k = rope.apply(k, start_pos=0)
 
         C = self.chunk_size
         L = self.left_chunks
@@ -602,13 +653,16 @@ class ChunkedSelfAttention(nn.Module):
                     | ((~q_ok[:, :, :, None]) & self_diag[None, None, :, :])
                 ).reshape(B * N_blk, 1, Q_blk, K_blk)
 
-            attn_out = F.scaled_dot_product_attention(
-                q_blk,
-                k_blk,
-                v_blk,
-                attn_mask=blk_mask,
-                dropout_p=self.dropout if self.training else 0.0,
-            )
+            if blk_mask.is_floating_point() and blk_mask.dtype != q_blk.dtype:
+                blk_mask = blk_mask.to(q_blk.dtype)
+            with _sdpa_cudnn_context(x.is_cuda):
+                attn_out = F.scaled_dot_product_attention(
+                    q_blk,
+                    k_blk,
+                    v_blk,
+                    attn_mask=blk_mask,
+                    dropout_p=self.dropout if self.training else 0.0,
+                )
             attn_out = attn_out.view(B, N_blk, self.n_heads, Q_blk, self.head_dim).permute(0, 2, 1, 3, 4)
             attn_out = attn_out.reshape(B, self.n_heads, N_blk * Q_blk, self.head_dim)[:, :, :T, :]
             attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, D)
@@ -630,13 +684,16 @@ class ChunkedSelfAttention(nn.Module):
                 mask = (mask[None, :, :] & k_valid[:, None, :]) | (q_pad[:, :, None] & eye[None, :, :])
                 mask = mask[:, None, :, :]
 
-        attn_out = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=mask,
-            dropout_p=self.dropout if self.training else 0.0,
-        )
+        if mask.is_floating_point() and mask.dtype != q.dtype:
+            mask = mask.to(q.dtype)
+        with _sdpa_cudnn_context(x.is_cuda):
+            attn_out = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=mask,
+                dropout_p=self.dropout if self.training else 0.0,
+            )
         attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, D)
         return self.out_proj(attn_out)
 
@@ -706,9 +763,18 @@ class StreamingTransformerBlock(nn.Module):
             rope: RotaryEmbedding,
             valid_lengths: Optional[torch.Tensor] = None,
             attn_mask: Optional[torch.Tensor] = None,
+            rope_cos: Optional[torch.Tensor] = None,
+            rope_sin: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         x = x + self.drop1(
-            self.attn.forward_offline(self.norm1(x), rope, valid_lengths, attn_mask=attn_mask)
+            self.attn.forward_offline(
+                self.norm1(x),
+                rope,
+                valid_lengths,
+                attn_mask=attn_mask,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+            )
         )
         x = x + self.ffn(self.norm2(x))
         return x
@@ -761,7 +827,7 @@ class StreamingMorseTransformer(nn.Module):
         ffn_dim: int = 512,
         chunk_size: int = 16,
         left_chunks: int = 16,
-        max_offline_tokens: int = 2048,
+        max_offline_tokens: int = 8192,
         dropout: float = 0.1,
     ):
         super().__init__()
@@ -866,15 +932,30 @@ class StreamingMorseTransformer(nn.Module):
             use_ckpt = (
                 self.training
                 and torch.is_grad_enabled()
-                and (force_ckpt or (self.n_layers >= 16 and (B * T * T > 9_000_000)))
+                and (force_ckpt or (self.n_layers >= 16 and (B * T * T > 15_000_000)))
             )
+        # Pre-convert bool mask to additive float mask ONCE (avoids 16x per-layer conversion & unlocks fastest cuDNN FMHA)
+        if x.is_cuda and attn_mask.dtype == torch.bool:
+            attn_mask = torch.zeros(attn_mask.shape, dtype=x.dtype, device=x.device).masked_fill(
+                ~attn_mask, float("-inf")
+            )
+        rope_cos, rope_sin = self.rope.get_cos_sin(0, T, x.dtype)
         for block in self.blocks:
             if use_ckpt:
                 x = grad_checkpoint(
-                    block.forward_offline, x, self.rope, None, attn_mask, use_reentrant=False
+                    block.forward_offline,
+                    x,
+                    self.rope,
+                    None,
+                    attn_mask,
+                    rope_cos,
+                    rope_sin,
+                    use_reentrant=False,
                 )
             else:
-                x = block.forward_offline(x, self.rope, attn_mask=attn_mask)
+                x = block.forward_offline(
+                    x, self.rope, attn_mask=attn_mask, rope_cos=rope_cos, rope_sin=rope_sin
+                )
         return self.ctc_head(self.final_norm(x))
 
     @torch.no_grad()
@@ -1197,6 +1278,116 @@ def _estimate_clip_sec(
     return dits * (1.2 / max(wpm, 1.0)) + avg_pad + n_spaces * stage.long_pause_prob * avg_lp
 
 
+import queue as _queue
+import threading as _threading
+
+
+class PrefetchBatchLoader:
+    """Overlaps CPU/GPU batch synthesis one batch ahead of training on a dedicated CUDA stream."""
+
+    def __init__(
+        self,
+        batch_gen: "BucketedBatchGenerator",
+        stage: "CurriculumStage",
+        batch_size: int,
+        frontend: "CausalSpectrogramFrontend",
+        rng: np.random.Generator,
+        device: torch.device,
+        num_steps: int,
+    ) -> None:
+        self._batch_gen = batch_gen
+        self._stage = stage
+        self._batch_size = batch_size
+        self._frontend = frontend
+        self._rng = rng
+        self._device = device
+        self._num_steps = int(num_steps)
+        self._is_cuda = device.type == "cuda"
+        self._stream = torch.cuda.Stream(device=device) if self._is_cuda else None
+        self._q: _queue.Queue = _queue.Queue(maxsize=1)
+        self._stop = _threading.Event()
+        self._thread = _threading.Thread(target=self._worker, name="morse-prefetch", daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        prev_evt = None
+        try:
+            for _ in range(self._num_steps):
+                if self._stop.is_set():
+                    break
+                # Wait for previous batch's async H2D copy & synth to complete before reusing pinned buffers
+                if prev_evt is not None:
+                    prev_evt.synchronize()
+                    prev_evt = None
+                if self._stop.is_set():
+                    break
+
+                if self._stream is not None:
+                    with torch.cuda.stream(self._stream):
+                        batch = self._batch_gen.next_batch(
+                            stage=self._stage,
+                            batch_size=self._batch_size,
+                            frontend=self._frontend,
+                            rng=self._rng,
+                            device=self._device,
+                        )
+                        evt = torch.cuda.Event()
+                        evt.record(self._stream)
+                    prev_evt = evt
+                else:
+                    batch = self._batch_gen.next_batch(
+                        stage=self._stage,
+                        batch_size=self._batch_size,
+                        frontend=self._frontend,
+                        rng=self._rng,
+                        device=self._device,
+                    )
+                    evt = None
+
+                while not self._stop.is_set():
+                    try:
+                        self._q.put((batch, evt, None), timeout=0.1)
+                        break
+                    except _queue.Full:
+                        continue
+        except BaseException as exc:
+            while not self._stop.is_set():
+                try:
+                    self._q.put((None, None, exc), timeout=0.1)
+                    break
+                except _queue.Full:
+                    continue
+
+    def next_batch(self) -> Dict[str, Any]:
+        batch, evt, exc = self._q.get()
+        if exc is not None:
+            raise exc
+        if evt is not None:
+            cur = torch.cuda.current_stream(self._device)
+            cur.wait_event(evt)
+            for val in batch.values():
+                if isinstance(val, torch.Tensor) and val.is_cuda:
+                    val.record_stream(cur)
+        return batch
+
+    def iter_steps(self):
+        try:
+            for step in range(1, self._num_steps + 1):
+                yield step
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except _queue.Empty:
+                break
+        if self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+
+
 class BucketedBatchGenerator:
     """Pools `pool_batches * batch_size` specs, sorts by duration, and yields shuffled buckets."""
 
@@ -1257,7 +1448,8 @@ class BucketedBatchGenerator:
             device=device,
             return_meta=False,
         )
-        specs, token_lengths = frontend.forward_batch(audio_b, lengths)
+        align_tok = 32 if device.type == "cuda" else 8
+        specs, token_lengths = frontend.forward_batch(audio_b, lengths, align_tokens=align_tok)
         audio_samples_t = lengths.sum(dtype=torch.int64)
 
         encoded = [encode_text(txt) for txt in clean_texts]
@@ -2846,7 +3038,17 @@ def run_training(
         stopped_early = False
         mastered_all = False
         epoch = start_epoch - 1
-        batch_gen = BucketedBatchGenerator(pool_batches=8)
+        train_model = model
+        if getattr(args, "compile", False) and device.type == "cuda":
+            try:
+                torch._dynamo.config.cache_size_limit = max(16, torch._dynamo.config.cache_size_limit)
+                train_model = torch.compile(model, dynamic=True)
+                logger.info("torch.compile(dynamic=True) enabled for training forward/backward (CNN stem eager).")
+            except Exception as exc:
+                logger.warning(f"torch.compile unavailable ({exc}); continuing in eager mode.")
+                train_model = model
+
+        batch_gen = BucketedBatchGenerator(pool_batches=16)
 
         while True:
             epoch += 1
@@ -2942,19 +3144,23 @@ def run_training(
             window_steps = 0
 
             batch_gen.reset()
+            prefetcher = PrefetchBatchLoader(
+                batch_gen=batch_gen,
+                stage=stage,
+                batch_size=eff_batch_size,
+                frontend=frontend,
+                rng=epoch_rng,
+                device=device,
+                num_steps=args.steps_per_epoch,
+            )
 
-            for step_in_epoch in range(1, args.steps_per_epoch + 1):
+            for step_in_epoch in prefetcher.iter_steps():
                 if should_stop():
                     stopped_early = True
+                    prefetcher.close()
                     break
 
-                batch = batch_gen.next_batch(
-                    stage=stage,
-                    batch_size=eff_batch_size,
-                    frontend=frontend,
-                    rng=epoch_rng,
-                    device=device,
-                )
+                batch = prefetcher.next_batch()
 
                 specs = batch["specs"]
                 tok_lens = batch["token_lengths"]
@@ -2966,7 +3172,7 @@ def run_training(
                 logits = loss = None
                 try:
                     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                        logits = model(specs, valid_lengths=tok_lens)
+                        logits = train_model(specs, valid_lengths=tok_lens)
                         loss = compute_ctc_and_dead_air_loss(
                             logits, tok_lens, targets, tgt_lens, ctc_loss_fn, n_empty=n_empty
                         )
@@ -2976,7 +3182,7 @@ def run_training(
                     optimizer.zero_grad(set_to_none=True)
                     torch.cuda.empty_cache()
                     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                        logits = model(specs, valid_lengths=tok_lens, force_ckpt=True)
+                        logits = train_model(specs, valid_lengths=tok_lens, force_ckpt=True)
                         loss = compute_ctc_and_dead_air_loss(
                             logits, tok_lens, targets, tgt_lens, ctc_loss_fn, n_empty=n_empty
                         )
@@ -3553,6 +3759,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--chunk-size", type=int, default=16, help="Tokens per streaming chunk (16 = 384 ms).")
     p.add_argument("--left-chunks", type=int, default=16, help="Past chunks retained in KV cache.")
     p.add_argument("--dropout", type=float, default=0.1, help="Dropout rate.")
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True) for training steps.")
 
     # Logging options
     p.add_argument("--log-every", type=int, default=25, help="Log training metrics every N steps.")
