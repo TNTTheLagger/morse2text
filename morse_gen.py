@@ -485,7 +485,12 @@ def generate_morse_batch(
         wpm_ranges.append(wpm_rng)
 
     max_len = max(lengths_list)
-    env_np = np.zeros((B, max_len), dtype=np.float32)
+    if dev.type == "cuda":
+        env_cpu = torch.zeros((B, max_len), dtype=torch.float32, pin_memory=True)
+        env_np = env_cpu.numpy()
+    else:
+        env_cpu = None
+        env_np = np.zeros((B, max_len), dtype=np.float32)
     ramp_max = int(sample_rate * 5.0 / 1000.0)
 
     for i, spans in enumerate(all_spans):
@@ -498,7 +503,7 @@ def generate_morse_batch(
                 row[pos : pos + ramp_len] = rise
                 row[pos + n_samp - ramp_len : pos + n_samp] = rise[::-1]
 
-    env = torch.from_numpy(env_np).to(dev, non_blocking=(dev.type == "cuda"))
+    env = env_cpu.to(dev, non_blocking=True) if env_cpu is not None else torch.from_numpy(env_np).to(dev)
     lengths = torch.tensor(lengths_list, dtype=torch.long, device=dev)
     t_idx = torch.arange(max_len, device=dev, dtype=torch.long)
     valid_mask = t_idx.unsqueeze(0) < lengths.unsqueeze(1)
@@ -511,17 +516,17 @@ def generate_morse_batch(
         dtype=torch.float64,
         device=dev,
     )
-    start_phases = torch.from_numpy(rng.uniform(0.0, 2.0 * np.pi, size=B)).to(dev, dtype=torch.float64)
+    start_phases = torch.rand((B,), device=dev, dtype=torch.float64, generator=t_gen) * (2.0 * math.pi)
     t_sec_64 = t_idx.to(torch.float64).unsqueeze(0) / float(sample_rate)
 
     any_drift = any(drift_flags)
     freq_t: Optional[torch.Tensor] = None
     if any_drift:
         drift_mask = torch.tensor(drift_flags, dtype=torch.bool, device=dev).unsqueeze(1)
-        lin_drift = torch.from_numpy(rng.uniform(-35.0, 35.0, size=B)).to(dev, dtype=torch.float64)
-        wob_hz = torch.from_numpy(rng.uniform(3.0, 12.0, size=B)).to(dev, dtype=torch.float64)
-        wob_rate = torch.from_numpy(rng.uniform(0.12, 0.45, size=B)).to(dev, dtype=torch.float64)
-        wob_phase = torch.from_numpy(rng.uniform(0.0, 2.0 * np.pi, size=B)).to(dev, dtype=torch.float64)
+        lin_drift = -35.0 + 70.0 * torch.rand((B,), device=dev, dtype=torch.float64, generator=t_gen)
+        wob_hz = 3.0 + 9.0 * torch.rand((B,), device=dev, dtype=torch.float64, generator=t_gen)
+        wob_rate = 0.12 + 0.33 * torch.rand((B,), device=dev, dtype=torch.float64, generator=t_gen)
+        wob_phase = torch.rand((B,), device=dev, dtype=torch.float64, generator=t_gen) * (2.0 * math.pi)
 
         denom = (lengths.clamp(min=2) - 1).to(torch.float64).unsqueeze(1)
         t_norm = (t_idx.to(torch.float64).unsqueeze(0) / denom).clamp(max=1.0)
@@ -534,6 +539,8 @@ def generate_morse_batch(
 
         freq_t = torch.where(drift_mask, drifted_freq, pitches_t.unsqueeze(1).expand(B, max_len))
         phase = start_phases.unsqueeze(1) + (2.0 * math.pi / float(sample_rate)) * torch.cumsum(freq_t, dim=1)
+        if not return_meta:
+            freq_t = None
     else:
         phase = start_phases.unsqueeze(1) + 2.0 * math.pi * pitches_t.unsqueeze(1) * t_sec_64
 
@@ -555,10 +562,10 @@ def generate_morse_batch(
     qsb_flags = [nt in ("qsb", "mixed") for nt in nt_list]
     if any(qsb_flags):
         t_sec_32 = t_sec_64.to(torch.float32)
-        f1 = torch.from_numpy(rng.uniform(0.12, 0.35, size=B).astype(np.float32)).to(dev).unsqueeze(1)
-        f2 = torch.from_numpy(rng.uniform(0.30, 0.75, size=B).astype(np.float32)).to(dev).unsqueeze(1)
-        p1 = torch.from_numpy(rng.uniform(0.0, 2.0 * np.pi, size=B).astype(np.float32)).to(dev).unsqueeze(1)
-        p2 = torch.from_numpy(rng.uniform(0.0, 2.0 * np.pi, size=B).astype(np.float32)).to(dev).unsqueeze(1)
+        f1 = 0.12 + 0.23 * torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen)
+        f2 = 0.30 + 0.45 * torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen)
+        p1 = torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen) * (2.0 * math.pi)
+        p2 = torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen) * (2.0 * math.pi)
         fade = (0.58 + 0.28 * torch.sin(2.0 * math.pi * f1 * t_sec_32 + p1) + 0.14 * torch.sin(2.0 * math.pi * f2 * t_sec_32 + p2)).clamp(0.12, 1.0)
         qsb_mask = torch.tensor(qsb_flags, dtype=torch.bool, device=dev).unsqueeze(1)
         audio = torch.where(qsb_mask, audio * fade, audio)
@@ -579,33 +586,50 @@ def generate_morse_batch(
             1.0 if nt in ("pink", "mixed") else (2.0 if nt == "brown" else 0.0)
             for nt in nt_list
         ]
-        if any(a > 0.0 for a in alphas) and max_len > 1:
+        colored_rows = [i for i, a in enumerate(alphas) if a > 0.0]
+        if colored_rows and max_len > 1:
             if dev.type == "cuda" and torch.backends.cuda.cufft_plan_cache.max_size > 32:
                 torch.backends.cuda.cufft_plan_cache.max_size = 32
+            n_col = len(colored_rows)
             n_fft = 1 << (max_len - 1).bit_length()
-            white_fft = torch.randn((B, n_fft), device=dev, dtype=torch.float32, generator=t_gen)
+            white_fft = torch.randn((n_col, n_fft), device=dev, dtype=torch.float32, generator=t_gen)
             freqs = torch.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate), device=dev)
-            alpha_t = torch.tensor(alphas, dtype=torch.float32, device=dev).unsqueeze(1)
+            alpha_t = torch.tensor([alphas[i] for i in colored_rows], dtype=torch.float32, device=dev).unsqueeze(1)
             spec = torch.fft.rfft(white_fft, dim=1)
-            scale_f = torch.zeros((B, freqs.numel()), device=dev, dtype=torch.float32)
+            scale_f = torch.zeros((n_col, freqs.numel()), device=dev, dtype=torch.float32)
             scale_f[:, 1:] = freqs[1:].unsqueeze(0).pow(-alpha_t / 2.0)
             colored = torch.fft.irfft(spec * scale_f, n=n_fft, dim=1)[:, :max_len]
-            colored_mask = alpha_t > 0.0
-            base_noise = torch.where(colored_mask, colored, white_fft[:, :max_len])
+            if n_col == B:
+                base_noise = colored
+            else:
+                base_noise = torch.randn((B, max_len), device=dev, dtype=torch.float32, generator=t_gen)
+                base_noise[torch.tensor(colored_rows, dtype=torch.long, device=dev)] = colored
         else:
             base_noise = torch.randn((B, max_len), device=dev, dtype=torch.float32, generator=t_gen)
 
         unit_noise = _normalize_valid_rms(base_noise)
 
-        # Crackle pops (for "crackle" and "mixed")
-        crackle_flags = [
-            has_noise_list[i] and nt_list[i] in ("crackle", "mixed") for i in range(B)
+        # Crackle pops (for "crackle" and "mixed") — compute only for crackle/mixed rows
+        crk_rows = [
+            i for i in range(B) if has_noise_list[i] and nt_list[i] in ("crackle", "mixed")
         ]
-        if any(crackle_flags):
-            crackle_bg = _normalize_valid_rms(
-                torch.randn((B, max_len), device=dev, dtype=torch.float32, generator=t_gen)
+        if crk_rows:
+            n_crk = len(crk_rows)
+            crk_idx_t = torch.tensor(crk_rows, dtype=torch.long, device=dev)
+            crk_valid_f = valid_f[crk_idx_t]
+            crk_valid_counts = valid_counts[crk_idx_t].unsqueeze(1)
+
+            def _norm_crk_rms(x: torch.Tensor) -> torch.Tensor:
+                x_v = x * crk_valid_f
+                mean = x_v.sum(dim=1, keepdim=True) / crk_valid_counts
+                x_c = (x_v - mean) * crk_valid_f
+                rms = torch.sqrt(x_c.square().sum(dim=1, keepdim=True) / crk_valid_counts).clamp(min=1e-8)
+                return x_c / rms
+
+            crackle_bg = _norm_crk_rms(
+                torch.randn((n_crk, max_len), device=dev, dtype=torch.float32, generator=t_gen)
             )
-            crackle_bursts = torch.zeros((B, max_len), device=dev, dtype=torch.float32)
+            crackle_bursts = torch.zeros((n_crk, max_len), device=dev, dtype=torch.float32)
             max_pop = max(2, int(0.015 * sample_rate))
             min_pop = max(1, int(0.002 * sample_rate))
 
@@ -615,12 +639,10 @@ def generate_morse_batch(
             taus_parts: list[np.ndarray] = []
             amps_parts: list[np.ndarray] = []
 
-            for i in range(B):
-                if not crackle_flags[i]:
-                    continue
-                L_i = lengths_list[i]
+            for local_i, orig_i in enumerate(crk_rows):
+                L_i = lengths_list[orig_i]
                 n_pops = max(1, int((L_i / float(sample_rate)) * float(rng.uniform(2.5, 7.0))))
-                b_idx_parts.append(np.full(n_pops, i, dtype=np.int64))
+                b_idx_parts.append(np.full(n_pops, local_i, dtype=np.int64))
                 starts_parts.append(rng.integers(0, max(1, L_i - 1), size=n_pops, dtype=np.int64))
                 plens_parts.append(rng.integers(min_pop, max_pop + 1, size=n_pops, dtype=np.int64))
                 taus_parts.append(rng.uniform(0.0005, 0.004, size=n_pops).astype(np.float32))
@@ -637,7 +659,8 @@ def generate_morse_batch(
                 k = torch.arange(max_pop, device=dev, dtype=torch.long).unsqueeze(0)
                 t_pop = k.to(torch.float32) / float(sample_rate)
                 pos = starts_t.unsqueeze(1) + k
-                clip_lens_pop = lengths[b_idx_t].unsqueeze(1)
+                crk_lengths = lengths[crk_idx_t]
+                clip_lens_pop = crk_lengths[b_idx_t].unsqueeze(1)
                 in_bounds = (k < plens_t.unsqueeze(1)) & (pos < clip_lens_pop)
                 rand_mod = 0.5 + 0.5 * torch.rand((b_idx_t.numel(), max_pop), device=dev, generator=t_gen)
                 vals = amps_t.unsqueeze(1) * torch.exp(-t_pop / taus_t.unsqueeze(1)) * rand_mod
@@ -646,13 +669,12 @@ def generate_morse_batch(
                 flat_idx = b_idx_t.unsqueeze(1) * max_len + pos.clamp(max=max_len - 1)
                 crackle_bursts.view(-1).scatter_add_(0, flat_idx.reshape(-1), vals.reshape(-1))
 
-            crackle_unit = _normalize_valid_rms(0.55 * crackle_bg + crackle_bursts)
-            is_crackle_only = torch.tensor([nt == "crackle" for nt in nt_list], dtype=torch.bool, device=dev).unsqueeze(1)
-            is_mixed = torch.tensor([nt == "mixed" for nt in nt_list], dtype=torch.bool, device=dev).unsqueeze(1)
-            mixed_unit = _normalize_valid_rms(0.65 * unit_noise + 0.35 * crackle_unit)
-
-            unit_noise = torch.where(is_crackle_only, crackle_unit, unit_noise)
-            unit_noise = torch.where(is_mixed, mixed_unit, unit_noise)
+            crackle_unit = _norm_crk_rms(0.55 * crackle_bg + crackle_bursts)
+            is_mixed_crk = torch.tensor(
+                [nt_list[i] == "mixed" for i in crk_rows], dtype=torch.bool, device=dev
+            ).unsqueeze(1)
+            mixed_unit = _norm_crk_rms(0.65 * unit_noise[crk_idx_t] + 0.35 * crackle_unit)
+            unit_noise[crk_idx_t] = torch.where(is_mixed_crk, mixed_unit, crackle_unit)
 
         snr_vals = torch.tensor(
             [0.0 if s is None else float(s) for s in snr_list],
@@ -664,10 +686,18 @@ def generate_morse_batch(
         audio = torch.where(has_noise_mask, audio + noise_rms.unsqueeze(1) * unit_noise, audio)
 
     # 5. Exact per-clip 99.5th-percentile normalization ignoring padding
-    abs_for_sort = audio.abs().masked_fill(~valid_mask, float("inf"))
-    sorted_abs, _ = abs_for_sort.sort(dim=1)
     q_idx = ((lengths - 1).to(torch.float32) * 0.995).round().long().clamp(min=0)
-    ref = sorted_abs.gather(1, q_idx.unsqueeze(1)).squeeze(1)
+    max_d = max((L - 1) - int(round((L - 1) * 0.995)) for L in lengths_list)
+    k_top = min(max_len, max(1, max_d + 3))
+    if k_top <= 2048:
+        abs_for_topk = audio.abs().masked_fill(~valid_mask, -1.0)
+        top_vals, _ = abs_for_topk.topk(k_top, dim=1, largest=True, sorted=True)
+        d_idx = (lengths - 1 - q_idx).clamp(0, k_top - 1)
+        ref = top_vals.gather(1, d_idx.unsqueeze(1)).squeeze(1)
+    else:
+        abs_for_sort = audio.abs().masked_fill(~valid_mask, float("inf"))
+        sorted_abs, _ = abs_for_sort.sort(dim=1)
+        ref = sorted_abs.gather(1, q_idx.unsqueeze(1)).squeeze(1)
     scale = torch.where(ref > 1e-8, 0.85 / ref.clamp(min=1e-8), torch.ones_like(ref))
     audio = (audio * scale.unsqueeze(1)).clamp(-1.0, 1.0) * valid_f
 

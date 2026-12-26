@@ -244,6 +244,23 @@ def encode_text(text: str, char_to_id: Dict[str, int] = CHAR_TO_ID) -> List[int]
     return [char_to_id[ch] for ch in text if ch in char_to_id and ch != "<blank>"]
 
 
+def greedy_ctc_decode_ids(
+    ids: List[int],
+    valid_len: Optional[int] = None,
+    id_to_char: Dict[int, str] = ID_TO_CHAR,
+) -> str:
+    """Greedy CTC decode from a precomputed 1D list of argmax token IDs."""
+    if valid_len is not None:
+        ids = ids[:valid_len]
+    out: List[str] = []
+    prev = BLANK_ID
+    for tok in ids:
+        if tok != BLANK_ID and tok != prev:
+            out.append(id_to_char[tok])
+        prev = tok
+    return "".join(out)
+
+
 def greedy_ctc_decode(
     logits_2d: torch.Tensor,
     valid_len: Optional[int] = None,
@@ -252,14 +269,7 @@ def greedy_ctc_decode(
     """Greedy CTC decode for a single (T, V) tensor."""
     if valid_len is not None:
         logits_2d = logits_2d[:valid_len]
-    ids = logits_2d.argmax(dim=-1).tolist()
-    out: List[str] = []
-    prev = BLANK_ID
-    for tok in ids:
-        if tok != BLANK_ID and tok != prev:
-            out.append(id_to_char[tok])
-        prev = tok
-    return "".join(out)
+    return greedy_ctc_decode_ids(logits_2d.argmax(dim=-1).tolist(), id_to_char=id_to_char)
 
 
 class StreamingCTCDecoder:
@@ -1248,20 +1258,22 @@ class BucketedBatchGenerator:
             return_meta=False,
         )
         specs, token_lengths = frontend.forward_batch(audio_b, lengths)
-        audio_samples = int(lengths.sum(dtype=torch.int64).item())
-        audio_sec = audio_samples / float(frontend.cfg.sample_rate)
+        audio_samples_t = lengths.sum(dtype=torch.int64)
 
         encoded = [encode_text(txt) for txt in clean_texts]
+        tgt_len_list = [len(seq) for seq in encoded]
+        n_empty = sum(1 for x in tgt_len_list if x == 0)
         flat_targets = [tok for seq in encoded for tok in seq]
+        nb = device.type == "cuda"
         return {
             "specs": specs,
             "token_lengths": token_lengths,
-            "targets": torch.tensor(flat_targets, dtype=torch.long, device=device),
-            "target_lengths": torch.tensor([len(seq) for seq in encoded], dtype=torch.long, device=device),
+            "targets": torch.tensor(flat_targets, dtype=torch.long).to(device, non_blocking=nb),
+            "target_lengths": torch.tensor(tgt_len_list, dtype=torch.long).to(device, non_blocking=nb),
+            "n_empty": n_empty,
             "texts": clean_texts,
             "metas": None,
-            "audio_sec": audio_sec,
-            "audio_samples": audio_samples,
+            "audio_samples_t": audio_samples_t,
         }
 
 
@@ -1312,13 +1324,20 @@ def compute_ctc_and_dead_air_loss(
     targets: torch.Tensor,
     tgt_lens: torch.Tensor,
     ctc_loss_fn: nn.CTCLoss,
+    n_empty: Optional[int] = None,
 ) -> torch.Tensor:
     B = logits.size(0)
     log_probs = logits.float().log_softmax(dim=-1)
 
+    if n_empty == 0:
+        return ctc_loss_fn(log_probs.transpose(0, 1), targets, tok_lens, tgt_lens)
+
     non_empty = tgt_lens > 0
-    n_non_empty = int(non_empty.sum().item())
-    n_empty = B - n_non_empty
+    if n_empty is None:
+        n_non_empty = int(non_empty.sum().item())
+        n_empty = B - n_non_empty
+    else:
+        n_non_empty = B - n_empty
 
     if n_non_empty == B:
         return ctc_loss_fn(log_probs.transpose(0, 1), targets, tok_lens, tgt_lens)
@@ -2546,18 +2565,18 @@ def evaluate_validation(
             chunk_pairs = indexed[start : start + max_bs]
             slice_items = [it for _, it in chunk_pairs]
             batch = collate_val_items(slice_items)
-            specs = batch["specs"].to(device)
-            tok_lens = batch["token_lengths"].to(device)
-            targets = batch["targets"].to(device)
-            tgt_lens = batch["target_lengths"].to(device)
+            specs = batch["specs"].to(device, non_blocking=use_amp)
+            tok_lens = batch["token_lengths"].to(device, non_blocking=use_amp)
+            targets = batch["targets"].to(device, non_blocking=use_amp)
+            tgt_lens = batch["target_lengths"].to(device, non_blocking=use_amp)
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 logits = model(specs, valid_lengths=tok_lens)
             sample_losses = compute_per_sample_losses(logits, tok_lens, targets, tgt_lens).cpu().tolist()
-            logits_cpu = logits.cpu()
+            pred_ids_batch = logits.argmax(dim=-1).to(torch.uint8).cpu().tolist()
 
             for i, (orig_idx, item) in enumerate(chunk_pairs):
-                pred = greedy_ctc_decode(logits_cpu[i], valid_len=int(batch["token_lengths"][i]))
+                pred = greedy_ctc_decode_ids(pred_ids_batch[i], valid_len=int(batch["token_lengths"][i]))
                 decoded[orig_idx] = (item, pred, float(sample_losses[i]))
 
         for entry in decoded:
@@ -2565,19 +2584,20 @@ def evaluate_validation(
             record_sample(*entry)
 
     # Length-sorted batched evaluation for regular clips and 100–500ch stream clips
-    eval_batched_group(regular_items, max_bs=max(1, min(batch_size, 32)))
+    eval_batched_group(regular_items, max_bs=max(batch_size, 64))
     eval_batched_group(stream_items, max_bs=max(1, min(batch_size, 4)))
 
     # Exact O(1)-memory streaming evaluation for super-long 100-char clips
     for item in long_items:
-        spec = item["spec"].unsqueeze(0).to(device)  # (1, 1, F, T_mel)
+        spec = item["spec"].unsqueeze(0).to(device, non_blocking=use_amp)  # (1, 1, F, T_mel)
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             logits = model.forward_streaming_full(spec)  # (1, T_tok, V)
         tok_len = torch.tensor([logits.size(1)], dtype=torch.long, device=device)
-        targets = item["targets"].to(device)
+        targets = item["targets"].to(device, non_blocking=use_amp)
         tgt_len = torch.tensor([targets.numel()], dtype=torch.long, device=device)
         loss_val = float(compute_per_sample_losses(logits, tok_len, targets, tgt_len)[0].item())
-        pred = greedy_ctc_decode(logits[0].cpu(), valid_len=int(logits.size(1)))
+        pred_ids = logits[0].argmax(dim=-1).to(torch.uint8).cpu().tolist()
+        pred = greedy_ctc_decode_ids(pred_ids, valid_len=int(logits.size(1)))
         record_sample(item, pred, loss_val)
 
     bucket_cer_mean = {
@@ -2654,6 +2674,10 @@ def run_training(
     try:
         device = resolve_device(args.device)
         use_amp = device.type == "cuda"
+        if use_amp:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.set_float32_matmul_precision("high")
         use_bf16 = use_amp and torch.cuda.is_bf16_supported()
         amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
         use_scaler = use_amp and not use_bf16
@@ -2674,7 +2698,12 @@ def run_training(
         )
 
         model = StreamingMorseTransformer(**asdict(model_cfg)).to(device)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+        try:
+            optimizer = torch.optim.AdamW(
+                model.parameters(), lr=args.lr, weight_decay=1e-2, fused=(device.type == "cuda")
+            )
+        except (TypeError, RuntimeError):
+            optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
 
         total_steps: Optional[int] = None if unlimited_mode else (args.epochs * args.steps_per_epoch)
         warmup_steps = min(300, max(50, args.steps_per_epoch // 2))
@@ -2904,11 +2933,12 @@ def run_training(
             model.train()
             epoch_t0 = time.perf_counter()
             window_t0 = epoch_t0
-            window_loss = 0.0
-            window_grad = 0.0
-            window_finite_grads = 0
+            window_loss_t = torch.zeros((), dtype=torch.float32, device=device)
+            window_grad_t = torch.zeros((), dtype=torch.float32, device=device)
+            window_finite_t = torch.zeros((), dtype=torch.int64, device=device)
+            window_audio_samples_t = torch.zeros((), dtype=torch.int64, device=device)
+            zero_f32 = torch.zeros((), dtype=torch.float32, device=device)
             window_skipped = 0
-            window_audio_sec = 0.0
             window_steps = 0
 
             batch_gen.reset()
@@ -2930,13 +2960,16 @@ def run_training(
                 tok_lens = batch["token_lengths"]
                 targets = batch["targets"]
                 tgt_lens = batch["target_lengths"]
+                n_empty = batch["n_empty"]
 
                 optimizer.zero_grad(set_to_none=True)
                 logits = loss = None
                 try:
                     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                         logits = model(specs, valid_lengths=tok_lens)
-                        loss = compute_ctc_and_dead_air_loss(logits, tok_lens, targets, tgt_lens, ctc_loss_fn)
+                        loss = compute_ctc_and_dead_air_loss(
+                            logits, tok_lens, targets, tgt_lens, ctc_loss_fn, n_empty=n_empty
+                        )
                     scaler.scale(loss).backward()
                 except torch.cuda.OutOfMemoryError:
                     logits = loss = None
@@ -2944,10 +2977,16 @@ def run_training(
                     torch.cuda.empty_cache()
                     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                         logits = model(specs, valid_lengths=tok_lens, force_ckpt=True)
-                        loss = compute_ctc_and_dead_air_loss(logits, tok_lens, targets, tgt_lens, ctc_loss_fn)
+                        loss = compute_ctc_and_dead_air_loss(
+                            logits, tok_lens, targets, tgt_lens, ctc_loss_fn, n_empty=n_empty
+                        )
                     scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0))
+                grad_norm_t = torch.as_tensor(
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0),
+                    device=device,
+                    dtype=torch.float32,
+                )
 
                 scale_before = scaler.get_scale() if use_scaler else 1.0
                 scaler.step(optimizer)
@@ -2968,19 +3007,21 @@ def run_training(
                     window_skipped += 1
 
                 global_step += 1
-                window_loss += float(loss.item())
-                if math.isfinite(grad_norm):
-                    window_grad += grad_norm
-                    window_finite_grads += 1
-                window_audio_sec += float(batch["audio_sec"])
-                total_audio_samples += int(batch["audio_samples"])
+                window_loss_t.add_(loss.detach().float())
+                is_fin = torch.isfinite(grad_norm_t)
+                window_grad_t.add_(torch.where(is_fin, grad_norm_t, zero_f32))
+                window_finite_t.add_(is_fin.to(torch.int64))
+                window_audio_samples_t.add_(batch["audio_samples_t"])
                 window_steps += 1
 
                 if step_in_epoch % args.log_every == 0 or step_in_epoch == args.steps_per_epoch:
                     dt = max(1e-6, time.perf_counter() - window_t0)
-                    avg_loss = window_loss / window_steps
-                    avg_grad = (window_grad / window_finite_grads) if window_finite_grads > 0 else float("nan")
-                    audio_rate = window_audio_sec / dt
+                    avg_loss = float(window_loss_t.item()) / window_steps
+                    n_fin = int(window_finite_t.item())
+                    avg_grad = (float(window_grad_t.item()) / n_fin) if n_fin > 0 else float("nan")
+                    win_samples = int(window_audio_samples_t.item())
+                    total_audio_samples += win_samples
+                    audio_rate = (win_samples / float(fe_cfg.sample_rate)) / dt
                     lr_now = optimizer.param_groups[0]["lr"]
                     elapsed = time.perf_counter() - train_start_time
                     skip_note = f" │ Skipped {window_skipped}" if window_skipped > 0 else ""
@@ -3020,14 +3061,15 @@ def run_training(
                         }
                     )
                     window_t0 = time.perf_counter()
-                    window_loss = 0.0
-                    window_grad = 0.0
-                    window_finite_grads = 0
+                    window_loss_t.zero_()
+                    window_grad_t.zero_()
+                    window_finite_t.zero_()
+                    window_audio_samples_t.zero_()
                     window_skipped = 0
-                    window_audio_sec = 0.0
                     window_steps = 0
 
             if stopped_early:
+                total_audio_samples += int(window_audio_samples_t.item())
                 last_path = os.path.splitext(args.checkpoint)[0] + "_last.pt"
                 save_checkpoint(
                     last_path, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
