@@ -103,8 +103,8 @@ DIGITS = list("0123456789")
 ALPHANUM = LETTERS + DIGITS
 PUNCT = list(".,?/=+-'!")
 
-CHAPTER_BUCKETS: Tuple[str, ...] = ("easy", "med", "hard", "dead", "rand")
-ALL_VAL_BUCKETS: Tuple[str, ...] = ("easy", "med", "hard", "dead", "rand", "long")
+CHAPTER_BUCKETS: Tuple[str, ...] = ("easy", "med", "hard", "dead", "rand", "stream")
+ALL_VAL_BUCKETS: Tuple[str, ...] = ("easy", "med", "hard", "dead", "rand", "stream", "long", "long1k")
 
 
 def generate_mixed_text(rng: np.random.Generator, target_chars: int) -> str:
@@ -233,6 +233,10 @@ def generate_exact_length_text(
 def generate_text_for_mode(rng: np.random.Generator, target_chars: int, text_mode: str) -> str:
     if text_mode == "pure_random":
         return generate_arbitrary_random_text(rng, target_chars)
+    if text_mode == "both":
+        if rng.random() < 0.50:
+            return generate_arbitrary_random_text(rng, target_chars)
+        return generate_mixed_text(rng, target_chars)
     return generate_mixed_text(rng, target_chars)
 
 
@@ -550,6 +554,56 @@ class ChunkedSelfAttention(nn.Module):
         k = rope.apply(self._split_heads(k), start_pos=0)
         v = self._split_heads(v)
 
+        C = self.chunk_size
+        L = self.left_chunks
+        window_thresh = max(1024, (L + 2) * C)
+        if T > window_thresh:
+            G = max(1, L)
+            Q_blk = G * C
+            pad_left = L * C
+            K_blk = (L + G) * C
+            pad_right = (Q_blk - (T % Q_blk)) % Q_blk
+            N_blk = (T + pad_right) // Q_blk
+
+            q_blk = F.pad(q, (0, 0, 0, pad_right)).view(B, self.n_heads, N_blk, Q_blk, self.head_dim)
+            q_blk = q_blk.permute(0, 2, 1, 3, 4).reshape(B * N_blk, self.n_heads, Q_blk, self.head_dim)
+            k_blk = F.pad(k, (0, 0, pad_left, pad_right)).unfold(2, K_blk, Q_blk)
+            k_blk = k_blk.permute(0, 2, 1, 4, 3).reshape(B * N_blk, self.n_heads, K_blk, self.head_dim)
+            v_blk = F.pad(v, (0, 0, pad_left, pad_right)).unfold(2, K_blk, Q_blk)
+            v_blk = v_blk.permute(0, 2, 1, 4, 3).reshape(B * N_blk, self.n_heads, K_blk, self.head_dim)
+
+            if attn_mask is not None:
+                blk_mask = attn_mask
+            else:
+                r_idx = torch.arange(Q_blk, device=x.device)
+                w_idx = torch.arange(K_blk, device=x.device)
+                qc_local = (r_idx // C)[:, None]
+                kc_local = ((w_idx // C) - L)[None, :]
+                causal_local = (kc_local <= qc_local) & (kc_local >= qc_local - L)
+                blk_starts = (torch.arange(N_blk, device=x.device) * Q_blk)[:, None]
+                q_pos = blk_starts + r_idx[None, :]
+                k_pos = blk_starts - pad_left + w_idx[None, :]
+                lens = valid_lengths if valid_lengths is not None else torch.full((B,), T, device=x.device)
+                q_ok = q_pos[None, :, :] < lens[:, None, None]
+                k_ok = (k_pos[None, :, :] >= 0) & (k_pos[None, :, :] < lens[:, None, None])
+                self_diag = w_idx[None, :] == (pad_left + r_idx[:, None])
+                blk_mask = (
+                    (q_ok[:, :, :, None] & k_ok[:, :, None, :] & causal_local[None, None, :, :])
+                    | ((~q_ok[:, :, :, None]) & self_diag[None, None, :, :])
+                ).reshape(B * N_blk, 1, Q_blk, K_blk)
+
+            attn_out = F.scaled_dot_product_attention(
+                q_blk,
+                k_blk,
+                v_blk,
+                attn_mask=blk_mask,
+                dropout_p=self.dropout if self.training else 0.0,
+            )
+            attn_out = attn_out.view(B, N_blk, self.n_heads, Q_blk, self.head_dim).permute(0, 2, 1, 3, 4)
+            attn_out = attn_out.reshape(B, self.n_heads, N_blk * Q_blk, self.head_dim)[:, :, :T, :]
+            attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, D)
+            return self.out_proj(attn_out)
+
         if attn_mask is not None:
             mask = attn_mask
         else:
@@ -747,6 +801,40 @@ class StreamingMorseTransformer(nn.Module):
             mask = mask[:, None, :, :]
         return mask
 
+    def _build_window_mask(
+        self,
+        B: int,
+        T: int,
+        valid_lengths: Optional[torch.Tensor],
+        device: torch.device,
+    ) -> torch.Tensor:
+        C = self.chunk_size
+        L = self.left_chunks
+        G = max(1, L)
+        Q_blk = G * C
+        pad_left = L * C
+        K_blk = (L + G) * C
+        pad_right = (Q_blk - (T % Q_blk)) % Q_blk
+        N_blk = (T + pad_right) // Q_blk
+
+        r_idx = torch.arange(Q_blk, device=device)
+        w_idx = torch.arange(K_blk, device=device)
+        qc_local = (r_idx // C)[:, None]
+        kc_local = ((w_idx // C) - L)[None, :]
+        causal_local = (kc_local <= qc_local) & (kc_local >= qc_local - L)
+        blk_starts = (torch.arange(N_blk, device=device) * Q_blk)[:, None]
+        q_pos = blk_starts + r_idx[None, :]
+        k_pos = blk_starts - pad_left + w_idx[None, :]
+        lens = valid_lengths if valid_lengths is not None else torch.full((B,), T, device=device)
+        q_ok = q_pos[None, :, :] < lens[:, None, None]
+        k_ok = (k_pos[None, :, :] >= 0) & (k_pos[None, :, :] < lens[:, None, None])
+        self_diag = w_idx[None, :] == (pad_left + r_idx[:, None])
+        blk_mask = (
+            (q_ok[:, :, :, None] & k_ok[:, :, None, :] & causal_local[None, None, :, :])
+            | ((~q_ok[:, :, :, None]) & self_diag[None, None, :, :])
+        )
+        return blk_mask.reshape(B * N_blk, 1, Q_blk, K_blk)
+
     def forward(
         self,
         spec: torch.Tensor,
@@ -755,12 +843,21 @@ class StreamingMorseTransformer(nn.Module):
     ) -> torch.Tensor:
         x, _, _ = self.stem(spec)
         B, T, _ = x.shape
-        attn_mask = self._build_offline_mask(T, valid_lengths, x.device)
-        use_ckpt = (
-            self.training
-            and torch.is_grad_enabled()
-            and (force_ckpt or (self.n_layers >= 16 and (B * T * T > 9_000_000)))
-        )
+        window_thresh = max(1024, (self.left_chunks + 2) * self.chunk_size)
+        if T > window_thresh:
+            attn_mask = self._build_window_mask(B, T, valid_lengths, x.device)
+            use_ckpt = (
+                self.training
+                and torch.is_grad_enabled()
+                and (force_ckpt or (B * T * self.n_layers > 500_000))
+            )
+        else:
+            attn_mask = self._build_offline_mask(T, valid_lengths, x.device)
+            use_ckpt = (
+                self.training
+                and torch.is_grad_enabled()
+                and (force_ckpt or (self.n_layers >= 16 and (B * T * T > 9_000_000)))
+            )
         for block in self.blocks:
             if use_ckpt:
                 x = grad_checkpoint(
@@ -805,7 +902,7 @@ class StreamingMorseTransformer(nn.Module):
 
 
 # ===========================================================================
-# 7. 5-Phase Curriculum & Direct GPU Batch Synthesis
+# 7. 6-Phase Curriculum & Direct GPU Batch Synthesis
 # ===========================================================================
 @dataclass
 class CurriculumStage:
@@ -824,6 +921,9 @@ class CurriculumStage:
     empty_duration_sec: Tuple[float, float] = (1.5, 4.0)
     target_sec_range: Tuple[float, float] = (3.0, 7.5)
     text_mode: str = "mixed"
+    char_len_range: Optional[Tuple[int, int]] = None
+    difficulty_mix: bool = False
+    max_batch_size: Optional[int] = None
 
 
 CURRICULUM_STAGES: List[CurriculumStage] = [
@@ -906,22 +1006,100 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         target_sec_range=(1.5, 5.0),
         text_mode="pure_random",
     ),
+    CurriculumStage(
+        name="Phase 6: Long Streaming Sequences (100–500 Chars, All Difficulties & Mixed/Random)",
+        wpm_range=(6.0, 42.0),
+        pitch_range=(300.0, 1200.0),
+        snr_range=(-6.0, 18.0),
+        noise_types=("none", "white", "pink", "brown", "crackle", "qsb", "mixed"),
+        p_speed_dev=0.75,
+        p_drift=0.60,
+        p_farnsworth=0.25,
+        long_pause_prob=0.08,
+        long_pause_sec=(1.5, 4.0),
+        pad_sec=(0.15, 2.5),
+        p_dead_air=0.04,
+        empty_duration_sec=(2.0, 6.0),
+        target_sec_range=(15.0, 120.0),
+        text_mode="both",
+        char_len_range=(100, 500),
+        difficulty_mix=True,
+        max_batch_size=4,
+    ),
 ]
 
 
 def get_stage_for_epoch(epoch: int, total_epochs: int, use_curriculum: bool) -> Tuple[int, CurriculumStage]:
     if not use_curriculum:
-        return 5, CURRICULUM_STAGES[-1]
+        return len(CURRICULUM_STAGES), CURRICULUM_STAGES[-1]
     frac = (epoch - 1) / max(1, total_epochs)
-    if frac < 0.15:
+    if frac < 0.12:
         return 1, CURRICULUM_STAGES[0]
-    if frac < 0.35:
+    if frac < 0.28:
         return 2, CURRICULUM_STAGES[1]
-    if frac < 0.55:
+    if frac < 0.46:
         return 3, CURRICULUM_STAGES[2]
-    if frac < 0.75:
+    if frac < 0.64:
         return 4, CURRICULUM_STAGES[3]
-    return 5, CURRICULUM_STAGES[4]
+    if frac < 0.82:
+        return 5, CURRICULUM_STAGES[4]
+    return 6, CURRICULUM_STAGES[5]
+
+
+def _sample_clip_params(
+    stage: CurriculumStage,
+    count: int,
+    rng: np.random.Generator,
+) -> Tuple[List[str], List[float], List[float], List[Optional[float]], List[str], List[bool], List[bool], List[bool]]:
+    if not stage.difficulty_mix:
+        wpms = rng.uniform(stage.wpm_range[0], stage.wpm_range[1], size=count).tolist()
+        pitches = rng.uniform(stage.pitch_range[0], stage.pitch_range[1], size=count).tolist()
+        noise_types = rng.choice(stage.noise_types, size=count).tolist()
+        snrs = [None if nt == "none" else float(rng.uniform(*stage.snr_range)) for nt in noise_types]
+        speed_devs = (rng.random(count) < stage.p_speed_dev).tolist()
+        drifts = (rng.random(count) < stage.p_drift).tolist()
+        farnsworths = (rng.random(count) < stage.p_farnsworth).tolist()
+        min_chars = 1 if stage.text_mode == "pure_random" else 4
+        texts: List[str] = []
+        for i in range(count):
+            if stage.p_dead_air > 0.0 and rng.random() < stage.p_dead_air:
+                texts.append("")
+            elif stage.char_len_range is not None:
+                est_chars = int(rng.integers(stage.char_len_range[0], stage.char_len_range[1] + 1))
+                texts.append(generate_text_for_mode(rng, target_chars=est_chars, text_mode=stage.text_mode))
+            else:
+                target_sec = float(rng.uniform(*stage.target_sec_range))
+                est_chars = int(np.clip(round((wpms[i] * 5.0 / 60.0) * target_sec), min_chars, 28))
+                texts.append(generate_text_for_mode(rng, target_chars=est_chars, text_mode=stage.text_mode))
+        return texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths
+
+    texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths = [], [], [], [], [], [], [], []
+    lo_ch, hi_ch = stage.char_len_range if stage.char_len_range is not None else (100, 500)
+    for _ in range(count):
+        tier = int(rng.integers(0, 5))
+        src = CURRICULUM_STAGES[tier]
+        wpm = float(rng.uniform(*src.wpm_range))
+        pitch = float(rng.uniform(*src.pitch_range))
+        nt = str(rng.choice(src.noise_types))
+        snr = None if nt == "none" else float(rng.uniform(*src.snr_range))
+        sdev = bool(rng.random() < src.p_speed_dev)
+        drift = bool(rng.random() < src.p_drift)
+        fw = bool(rng.random() < src.p_farnsworth)
+        if stage.p_dead_air > 0.0 and tier >= 3 and rng.random() < stage.p_dead_air:
+            txt = ""
+        else:
+            n_chars = int(rng.integers(lo_ch, hi_ch + 1))
+            clip_mode = "pure_random" if tier == 4 else stage.text_mode
+            txt = generate_text_for_mode(rng, target_chars=n_chars, text_mode=clip_mode)
+        texts.append(txt)
+        pitches.append(pitch)
+        wpms.append(wpm)
+        snrs.append(snr)
+        noise_types.append(nt)
+        speed_devs.append(sdev)
+        drifts.append(drift)
+        farnsworths.append(fw)
+    return texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths
 
 
 @torch.no_grad()
@@ -933,26 +1111,9 @@ def generate_gpu_batch(
     device: torch.device,
     return_meta: bool = False,
 ) -> Dict[str, Any]:
-    wpms = rng.uniform(stage.wpm_range[0], stage.wpm_range[1], size=batch_size).tolist()
-    pitches = rng.uniform(stage.pitch_range[0], stage.pitch_range[1], size=batch_size).tolist()
-    noise_types = rng.choice(stage.noise_types, size=batch_size).tolist()
-    snrs = [
-        None if nt == "none" else float(rng.uniform(*stage.snr_range))
-        for nt in noise_types
-    ]
-    speed_devs = (rng.random(batch_size) < stage.p_speed_dev).tolist()
-    drifts = (rng.random(batch_size) < stage.p_drift).tolist()
-    farnsworths = (rng.random(batch_size) < stage.p_farnsworth).tolist()
-
-    min_chars = 1 if stage.text_mode == "pure_random" else 4
-    texts: List[str] = []
-    for i in range(batch_size):
-        if stage.p_dead_air > 0.0 and rng.random() < stage.p_dead_air:
-            texts.append("")
-        else:
-            target_sec = float(rng.uniform(*stage.target_sec_range))
-            est_chars = int(np.clip(round((wpms[i] * 5.0 / 60.0) * target_sec), min_chars, 28))
-            texts.append(generate_text_for_mode(rng, target_chars=est_chars, text_mode=stage.text_mode))
+    texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths = _sample_clip_params(
+        stage, batch_size, rng
+    )
 
     audio_b, lengths, clean_texts, metas = generate_morse_batch(
         texts=texts,
@@ -1040,25 +1201,13 @@ class BucketedBatchGenerator:
         self, stage: CurriculumStage, batch_size: int, rng: np.random.Generator
     ) -> None:
         n = batch_size * self.pool_batches
-        wpms = rng.uniform(stage.wpm_range[0], stage.wpm_range[1], size=n).tolist()
-        pitches = rng.uniform(stage.pitch_range[0], stage.pitch_range[1], size=n).tolist()
-        noise_types = rng.choice(stage.noise_types, size=n).tolist()
-        snrs = [None if nt == "none" else float(rng.uniform(*stage.snr_range)) for nt in noise_types]
-        speed_devs = (rng.random(n) < stage.p_speed_dev).tolist()
-        drifts = (rng.random(n) < stage.p_drift).tolist()
-        farnsworths = (rng.random(n) < stage.p_farnsworth).tolist()
-
-        min_chars = 1 if stage.text_mode == "pure_random" else 4
+        texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths = _sample_clip_params(
+            stage, n, rng
+        )
         items: List[Tuple[float, Any, ...]] = []
         for i in range(n):
-            if stage.p_dead_air > 0.0 and rng.random() < stage.p_dead_air:
-                txt = ""
-            else:
-                target_sec = float(rng.uniform(*stage.target_sec_range))
-                est_chars = int(np.clip(round((wpms[i] * 5.0 / 60.0) * target_sec), min_chars, 28))
-                txt = generate_text_for_mode(rng, target_chars=est_chars, text_mode=stage.text_mode)
-            est_sec = _estimate_clip_sec(txt, wpms[i], farnsworths[i], stage)
-            items.append((est_sec, txt, pitches[i], wpms[i], snrs[i], noise_types[i], speed_devs[i], drifts[i], farnsworths[i]))
+            est_sec = _estimate_clip_sec(texts[i], wpms[i], farnsworths[i], stage)
+            items.append((est_sec, texts[i], pitches[i], wpms[i], snrs[i], noise_types[i], speed_devs[i], drifts[i], farnsworths[i]))
 
         items.sort(key=lambda row: row[0])
         buckets = [items[k : k + batch_size] for k in range(0, n, batch_size)]
@@ -1199,6 +1348,7 @@ def compute_ctc_and_dead_air_loss(
 def build_fixed_validation_set(
     frontend: CausalSpectrogramFrontend,
     samples_per_bucket: int = 100,
+    long_samples_per_bucket: int = 25,
     device: torch.device = torch.device("cpu"),
     seed: int = 2026,
     gen_batch_size: int = 32,
@@ -1328,10 +1478,146 @@ def build_fixed_validation_set(
             }
         )
 
+    # --- Chapter 6 ("stream" bucket): 100–500 char clips across all difficulties & text modes ---
+    stream_count = max(5, int(long_samples_per_bucket))
+    stream_stage = CURRICULUM_STAGES[5]
+    stream_lengths = np.linspace(100, 500, num=stream_count, dtype=int).tolist()
+    rng.shuffle(stream_lengths)
+    stream_bs = max(1, min(chunk_bs, 4))
+
+    for s_start in range(0, stream_count, stream_bs):
+        sub_lens = stream_lengths[s_start : s_start + stream_bs]
+        s_texts, s_pitches, s_wpms, s_snrs, s_nts, s_sdevs, s_drifts, s_fws = [], [], [], [], [], [], [], []
+        for j, ch_len in enumerate(sub_lens):
+            tier = (s_start + j) % 5
+            src = CURRICULUM_STAGES[tier]
+            s_wpms.append(float(rng.uniform(*src.wpm_range)))
+            s_pitches.append(float(rng.uniform(*src.pitch_range)))
+            nt = str(rng.choice(src.noise_types))
+            s_nts.append(nt)
+            s_snrs.append(None if nt == "none" else float(rng.uniform(*src.snr_range)))
+            s_sdevs.append(bool(rng.random() < src.p_speed_dev))
+            s_drifts.append(bool(rng.random() < src.p_drift))
+            s_fws.append(bool(rng.random() < src.p_farnsworth))
+            t_mode = "pure_random" if (tier == 4 or ((s_start + j) % 2 == 1)) else "mixed"
+            n_pauses = max(2, ch_len // 100) if tier >= 3 else max(1, ch_len // 180)
+            s_texts.append(generate_exact_length_text(rng, exact_len=int(ch_len), text_mode=t_mode, n_pauses=n_pauses))
+
+        audio_b, lengths, clean_texts, metas = generate_morse_batch(
+            texts=s_texts,
+            pitches=s_pitches,
+            speeds=s_wpms,
+            noise_intensities=s_snrs,
+            noise_types=s_nts,
+            speed_deviations=s_sdevs,
+            drifts=s_drifts,
+            farnsworth=s_fws,
+            long_pause_prob=0.0,
+            long_pause_sec=stream_stage.long_pause_sec,
+            long_pause_token="\n",
+            sample_rate=frontend.cfg.sample_rate,
+            pad_sec=(0.3, 1.2),
+            seed=int(rng.integers(0, 2**31 - 1)),
+            device=device,
+            return_meta=True,
+        )
+        specs_g, tok_lens_g = frontend.forward_batch(audio_b, lengths)
+        specs_cpu = specs_g.cpu()
+        tok_lens_cpu = tok_lens_g.cpu()
+        assert metas is not None
+        for i in range(len(sub_lens)):
+            t_mel = int(tok_lens_cpu[i].item()) * 2
+            spec_i = specs_cpu[i, :, :, :t_mel].clone()
+            text_i = clean_texts[i]
+            meta_i = dict(metas[i])
+            meta_i["char_len"] = len(text_i)
+            val_items.append(
+                {
+                    "spec": spec_i,
+                    "targets": torch.tensor(encode_text(text_i), dtype=torch.long),
+                    "text": text_i,
+                    "meta": meta_i,
+                    "bucket": "stream",
+                    "streaming_eval": False,
+                }
+            )
+        del audio_b, lengths, specs_g, tok_lens_g, specs_cpu, tok_lens_cpu
+
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
     return val_items
+
+
+def build_long1k_validation_set(
+    frontend: CausalSpectrogramFrontend,
+    device: torch.device = torch.device("cpu"),
+    seed: int = 2026,
+) -> List[Dict[str, Any]]:
+    """
+    Builds 10 deterministic 1000-character streaming evaluation clips (`long1k` bucket)
+    covering all difficulty tiers and both ham/mixed & arbitrary random text.
+    Evaluated ONLY during Phase 6 (the final streaming test).
+    """
+    rng = np.random.default_rng(seed + 10000)
+    specs_1k = [
+        {"mode": "mixed",       "wpm": 20.0, "pitch": 700.0,  "snr": None, "nt": "none",    "sd": False, "dr": False, "fw": False, "pauses": 4},
+        {"mode": "pure_random", "wpm": 22.0, "pitch": 620.0,  "snr": 18.0, "nt": "white",   "sd": False, "dr": False, "fw": False, "pauses": 4},
+        {"mode": "mixed",       "wpm": 18.0, "pitch": 880.0,  "snr": 10.0, "nt": "pink",    "sd": True,  "dr": False, "fw": False, "pauses": 5},
+        {"mode": "pure_random", "wpm": 26.0, "pitch": 510.0,  "snr": 8.0,  "nt": "qsb",     "sd": True,  "dr": True,  "fw": False, "pauses": 5},
+        {"mode": "mixed",       "wpm": 15.0, "pitch": 980.0,  "snr": 2.0,  "nt": "brown",   "sd": True,  "dr": True,  "fw": True,  "pauses": 5},
+        {"mode": "pure_random", "wpm": 28.0, "pitch": 440.0,  "snr": -2.0, "nt": "crackle", "sd": True,  "dr": True,  "fw": False, "pauses": 6},
+        {"mode": "mixed",       "wpm": 21.0, "pitch": 760.0,  "snr": 4.0,  "nt": "mixed",   "sd": True,  "dr": True,  "fw": True,  "pauses": 8},
+        {"mode": "pure_random", "wpm": 32.0, "pitch": 1080.0, "snr": -4.0, "nt": "mixed",   "sd": True,  "dr": True,  "fw": False, "pauses": 8},
+        {"mode": "mixed",       "wpm": 12.0, "pitch": 360.0,  "snr": -5.0, "nt": "crackle", "sd": True,  "dr": True,  "fw": True,  "pauses": 6},
+        {"mode": "pure_random", "wpm": 36.0, "pitch": 1150.0, "snr": -5.0, "nt": "mixed",   "sd": True,  "dr": True,  "fw": False, "pauses": 6},
+    ]
+
+    items_1k: List[Dict[str, Any]] = []
+    for idx, cfg in enumerate(specs_1k):
+        txt = generate_exact_length_text(
+            rng, exact_len=1000, text_mode=cfg["mode"], n_pauses=cfg["pauses"]
+        )
+        audio_b, lengths, clean_texts, metas = generate_morse_batch(
+            texts=[txt],
+            pitches=[cfg["pitch"]],
+            speeds=[cfg["wpm"]],
+            noise_intensities=[cfg["snr"]],
+            noise_types=[cfg["nt"]],
+            speed_deviations=[cfg["sd"]],
+            drifts=[cfg["dr"]],
+            farnsworth=[cfg["fw"]],
+            long_pause_prob=0.0,
+            long_pause_sec=(1.8, 3.5),
+            long_pause_token="\n",
+            sample_rate=frontend.cfg.sample_rate,
+            pad_sec=(0.4, 1.0),
+            seed=seed + 11000 + idx,
+            device=device,
+            return_meta=True,
+        )
+        specs_g, tok_lens_g = frontend.forward_batch(audio_b, lengths)
+        t_mel = int(tok_lens_g[0].item()) * 2
+        spec_i = specs_g[0, :, :, :t_mel].cpu().clone()
+        text_i = clean_texts[0]
+        assert metas is not None
+        meta_i = dict(metas[0])
+        meta_i["char_len"] = len(text_i)
+        items_1k.append(
+            {
+                "spec": spec_i,
+                "targets": torch.tensor(encode_text(text_i), dtype=torch.long),
+                "text": text_i,
+                "meta": meta_i,
+                "bucket": "long1k",
+                "streaming_eval": True,
+            }
+        )
+        del audio_b, lengths, specs_g, tok_lens_g
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return items_1k
 
 
 def collate_val_items(items: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1614,6 +1900,8 @@ class MorseTrainingGUI:
     PURPLE = "#c084fc"
     PINK = "#f472b6"
     ORANGE = "#fb923c"
+    TEAL = "#2dd4bf"
+    ROSE = "#fb7185"
 
     def __init__(
         self,
@@ -1670,6 +1958,7 @@ class MorseTrainingGUI:
         self.mastery_loss = 0.01
         self.mastery_epochs = 2
         self.current_phase = 1
+        self.total_phases = len(CURRICULUM_STAGES)
         self.latest_val_results: List[Dict[str, Any]] = []
         self.active_bucket = tk.StringVar(value="all")
         self.errors_only = tk.BooleanVar(value=False)
@@ -1794,7 +2083,9 @@ class MorseTrainingGUI:
         self.cer_chart.add_series("hard", "Hard", self.AMBER, width=1.4)
         self.cer_chart.add_series("dead", "Dead", self.PURPLE, width=1.4)
         self.cer_chart.add_series("rand", "Rand", self.PINK, width=1.4)
+        self.cer_chart.add_series("stream", "Stream", self.TEAL, width=1.6)
         self.cer_chart.add_series("long", "Long100", self.ORANGE, width=1.8)
+        self.cer_chart.add_series("long1k", "Long1k", self.ROSE, width=1.8)
         self.cer_chart.canvas.grid(row=1, column=0, sticky="nsew")
 
         # Right column: Live Validation Inspector
@@ -1822,7 +2113,8 @@ class MorseTrainingGUI:
 
         for b_key, b_lbl in [
             ("all", "All"), ("easy", "Easy"), ("med", "Med"),
-            ("hard", "Hard"), ("dead", "Dead"), ("rand", "Rand"), ("long", "Long 100"),
+            ("hard", "Hard"), ("dead", "Dead"), ("rand", "Rand"),
+            ("stream", "Stream"), ("long", "Long 100"), ("long1k", "Long 1k"),
         ]:
             btn = tk.Button(
                 fbar, text=b_lbl, command=lambda k=b_key: self._set_bucket_filter(k),
@@ -1882,7 +2174,9 @@ class MorseTrainingGUI:
         self.val_text.tag_config("b_hard", foreground="#fbbf24", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_dead", foreground="#c084fc", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_rand", foreground="#f472b6", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("b_stream", foreground="#2dd4bf", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_long", foreground="#fb923c", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("b_long1k", foreground="#fb7185", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("cer_good", foreground="#4ade80", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("cer_mid", foreground="#fbbf24", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("cer_bad", foreground="#f87171", font=("Consolas", 8, "bold"))
@@ -1988,11 +2282,11 @@ class MorseTrainingGUI:
             m = item["meta"]
             snr_str = "clean" if m["snr_db"] is None else f"{m['snr_db']:+.1f}dB"
             lp_str = f" | {m['num_long_pauses']}p" if m.get("num_long_pauses", 0) > 0 else ""
-            len_str = f" | {len(item['ref'])}ch" if bucket == "long" else ""
+            len_str = f" | {len(item['ref'])}ch" if bucket in ("stream", "long", "long1k") else ""
             cer_tag = "cer_good" if cer == 0.0 else ("cer_mid" if cer <= 0.15 else "cer_bad")
 
             w.insert("end", f"#{idx:03d} ", "meta")
-            w.insert("end", f"[{bucket.upper():<4}] ", f"b_{bucket}")
+            w.insert("end", f"[{bucket.upper():<6}] ", f"b_{bucket}")
             w.insert(
                 "end",
                 f"{m['wpm_target']:4.1f} WPM │ {m['pitch_hz']:6.1f} Hz │ "
@@ -2056,6 +2350,7 @@ class MorseTrainingGUI:
                     self.total_steps = ev["total_steps"]
                     self.mastery_loss = ev["mastery_loss"]
                     self.mastery_epochs = ev["mastery_epochs"]
+                    self.total_phases = int(ev.get("total_phases", len(CURRICULUM_STAGES)))
                     mode_txt = (
                         f"Unlimited (≤{self.mastery_loss:.3g} × {self.mastery_epochs} ep)"
                         if self.unlimited_mode
@@ -2070,15 +2365,15 @@ class MorseTrainingGUI:
                     self.status_badge.configure(text="TRAINING", fg=self.GREEN)
                     if self.unlimited_mode:
                         self.loss_chart.add_hline(self.mastery_loss, f"target ≤ {self.mastery_loss:g}", self.GREEN)
-                    self.footer_var.set("Validation suite ready (incl. 2× 100-char long tests) — starting training...")
+                    self.footer_var.set("Validation suite ready (incl. 100–500ch stream & 100ch long tests) — starting training...")
 
                 elif etype == "stage":
                     p_idx = ev["phase_idx"]
                     self.current_phase = p_idx
                     if self.unlimited_mode:
-                        self.phase_badge.configure(text=f"PHASE {p_idx}/5 • 0/{self.mastery_epochs} ✓")
+                        self.phase_badge.configure(text=f"PHASE {p_idx}/{self.total_phases} • 0/{self.mastery_epochs} ✓")
                     else:
-                        self.phase_badge.configure(text=f"PHASE {p_idx}/5")
+                        self.phase_badge.configure(text=f"PHASE {p_idx}/{self.total_phases}")
                     self.footer_var.set(f"Curriculum -> {ev['name']}")
                     if ev["epoch"] > 1:
                         self.cer_chart.add_vline(ev["epoch"], f"P{p_idx}")
@@ -2093,7 +2388,7 @@ class MorseTrainingGUI:
                     self.kpi_vars["audio_rate"].set(f"{ev['audio_rate']:,.0f} s/s")
                     self.kpi_vars["audio_total"].set(self._format_audio_total(ev["total_audio_sec"]))
                     if self.unlimited_mode:
-                        self.kpi_vars["eta"].set(f"P{self.current_phase}/5 │ {ev['lr']:.1e}")
+                        self.kpi_vars["eta"].set(f"P{self.current_phase}/{self.total_phases} │ {ev['lr']:.1e}")
                     else:
                         self.kpi_vars["eta"].set(f"{ev['eta_min']:.1f}m │ {ev['lr']:.1e}")
                         self.progress["value"] = min(100.0, 100.0 * gstep / max(1, self.total_steps or 1))
@@ -2114,10 +2409,10 @@ class MorseTrainingGUI:
                         streak = ev["mastery_streak"]
                         p_idx = ev["phase_idx"]
                         self.phase_badge.configure(
-                            text=f"PHASE {p_idx}/5 • {streak}/{self.mastery_epochs} ✓",
+                            text=f"PHASE {p_idx}/{self.total_phases} • {streak}/{self.mastery_epochs} ✓",
                             fg=self.GREEN if streak > 0 else self.CYAN,
                         )
-                        prog_pct = ((p_idx - 1) + (streak / max(1, self.mastery_epochs))) / 5.0 * 100.0
+                        prog_pct = ((p_idx - 1) + (streak / max(1, self.mastery_epochs))) / float(self.total_phases) * 100.0
                         self.progress["value"] = min(100.0, prog_pct)
 
                     #self.loss_chart.append("val", ev["global_step"], ev["loss"])
@@ -2125,21 +2420,26 @@ class MorseTrainingGUI:
 
                     self.cer_chart.append("overall", ep, ev["cer"] * 100.0)
                     for bk in ALL_VAL_BUCKETS:
-                        self.cer_chart.append(bk, ep, ev["bucket_cer"][bk] * 100.0)
+                        v_cer = ev["bucket_cer"][bk]
+                        if math.isfinite(v_cer):
+                            self.cer_chart.append(bk, ep, v_cer * 100.0)
                     needs_chart_redraw = True
 
                     self.latest_val_results = ev["results"]
+                    l1k_str = f", Long1k {ev['bucket_cer']['long1k']:.1%}" if math.isfinite(ev["bucket_cer"]["long1k"]) else ""
                     self.val_title_var.set(
-                        f"LIVE VALIDATION — Epoch {ep:02d} (CER {ev['cer']:.2%}, Long100 {ev['bucket_cer']['long']:.1%})"
+                        f"LIVE VALIDATION — Epoch {ep:02d} (CER {ev['cer']:.2%}, Stream {ev['bucket_cer']['stream']:.1%}, "
+                        f"Long100 {ev['bucket_cer']['long']:.1%}{l1k_str})"
                     )
                     self._render_validation_list()
 
                     star = " ★ Best" if ev["improved"] else ""
                     b_loss = ev["bucket_loss"]
+                    l1k_loss_str = f" | L1k {b_loss['long1k']:.4f}" if math.isfinite(b_loss["long1k"]) else ""
                     self.footer_var.set(
                         f"Ep {ep:02d} ({ev['ep_dt']:.1f}s) │ Loss [E {b_loss['easy']:.4f} | M {b_loss['med']:.4f} | "
                         f"H {b_loss['hard']:.4f} | D {b_loss['dead']:.4f} | R {b_loss['rand']:.4f} | "
-                        f"L100 {b_loss['long']:.4f}] │ ActiveMax {act_max:.4f}{star}"
+                        f"S {b_loss['stream']:.4f} | L100 {b_loss['long']:.4f}{l1k_loss_str}] │ ActiveMax {act_max:.4f}{star}"
                     )
 
                 elif etype == "done":
@@ -2159,7 +2459,7 @@ class MorseTrainingGUI:
                     self.stop_btn.configure(
                         state="normal", text="Close Window", bg="#1e293b", fg=self.TEXT
                     )
-                    reason = "mastered all 5 phases" if mastered else ("stopped" if stopped else "complete")
+                    reason = f"mastered all {self.total_phases} phases" if mastered else ("stopped" if stopped else "complete")
                     self.footer_var.set(
                         f"Training {reason} in {ev['total_min']:.2f} min — Best Val CER: {ev['best_cer']:.2%}"
                     )
@@ -2200,7 +2500,8 @@ def evaluate_validation(
     model.eval()
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-    regular_items = [it for it in val_items if not it.get("streaming_eval", False)]
+    regular_items = [it for it in val_items if (not it.get("streaming_eval", False)) and it["bucket"] != "stream"]
+    stream_items = [it for it in val_items if (not it.get("streaming_eval", False)) and it["bucket"] == "stream"]
     long_items = [it for it in val_items if it.get("streaming_eval", False)]
 
     bucket_cers: Dict[str, List[float]] = {b: [] for b in ALL_VAL_BUCKETS}
@@ -2233,35 +2534,39 @@ def evaluate_validation(
         elif bucket in ("dead", "rand") and ("\n" not in examples[bucket][0]) and ("\n" in ref):
             examples[bucket] = (ref, pred, cer, loss_val, item["meta"])
 
-    # Length-sorted batched evaluation for regular clips
-    val_bs = max(1, min(batch_size, 32))
-    indexed_regular = sorted(
-        enumerate(regular_items),
-        key=lambda pair: pair[1]["spec"].size(-1),
-    )
-    decoded_regular: List[Optional[Tuple[Dict[str, Any], str, float]]] = [None] * len(regular_items)
+    def eval_batched_group(group_items: List[Dict[str, Any]], max_bs: int) -> None:
+        if not group_items:
+            return
+        indexed = sorted(
+            enumerate(group_items),
+            key=lambda pair: pair[1]["spec"].size(-1),
+        )
+        decoded: List[Optional[Tuple[Dict[str, Any], str, float]]] = [None] * len(group_items)
+        for start in range(0, len(indexed), max_bs):
+            chunk_pairs = indexed[start : start + max_bs]
+            slice_items = [it for _, it in chunk_pairs]
+            batch = collate_val_items(slice_items)
+            specs = batch["specs"].to(device)
+            tok_lens = batch["token_lengths"].to(device)
+            targets = batch["targets"].to(device)
+            tgt_lens = batch["target_lengths"].to(device)
 
-    for start in range(0, len(indexed_regular), val_bs):
-        chunk_pairs = indexed_regular[start : start + val_bs]
-        slice_items = [it for _, it in chunk_pairs]
-        batch = collate_val_items(slice_items)
-        specs = batch["specs"].to(device)
-        tok_lens = batch["token_lengths"].to(device)
-        targets = batch["targets"].to(device)
-        tgt_lens = batch["target_lengths"].to(device)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                logits = model(specs, valid_lengths=tok_lens)
+            sample_losses = compute_per_sample_losses(logits, tok_lens, targets, tgt_lens).cpu().tolist()
+            logits_cpu = logits.cpu()
 
-        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            logits = model(specs, valid_lengths=tok_lens)
-        sample_losses = compute_per_sample_losses(logits, tok_lens, targets, tgt_lens).cpu().tolist()
-        logits_cpu = logits.cpu()
+            for i, (orig_idx, item) in enumerate(chunk_pairs):
+                pred = greedy_ctc_decode(logits_cpu[i], valid_len=int(batch["token_lengths"][i]))
+                decoded[orig_idx] = (item, pred, float(sample_losses[i]))
 
-        for i, (orig_idx, item) in enumerate(chunk_pairs):
-            pred = greedy_ctc_decode(logits_cpu[i], valid_len=int(batch["token_lengths"][i]))
-            decoded_regular[orig_idx] = (item, pred, float(sample_losses[i]))
+        for entry in decoded:
+            assert entry is not None
+            record_sample(*entry)
 
-    for entry in decoded_regular:
-        assert entry is not None
-        record_sample(*entry)
+    # Length-sorted batched evaluation for regular clips and 100–500ch stream clips
+    eval_batched_group(regular_items, max_bs=max(1, min(batch_size, 32)))
+    eval_batched_group(stream_items, max_bs=max(1, min(batch_size, 4)))
 
     # Exact O(1)-memory streaming evaluation for super-long 100-char clips
     for item in long_items:
@@ -2276,10 +2581,12 @@ def evaluate_validation(
         record_sample(item, pred, loss_val)
 
     bucket_cer_mean = {
-        b: (float(np.mean(bucket_cers[b])) if bucket_cers[b] else 1.0) for b in ALL_VAL_BUCKETS
+        b: (float(np.mean(bucket_cers[b])) if bucket_cers[b] else (float("nan") if b == "long1k" else 1.0))
+        for b in ALL_VAL_BUCKETS
     }
     bucket_loss_mean = {
-        b: (float(np.mean(bucket_losses[b])) if bucket_losses[b] else float("inf")) for b in ALL_VAL_BUCKETS
+        b: (float(np.mean(bucket_losses[b])) if bucket_losses[b] else (float("nan") if b == "long1k" else float("inf")))
+        for b in ALL_VAL_BUCKETS
     }
 
     return {
@@ -2400,11 +2707,12 @@ def run_training(
         scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
         ctc_loss_fn = nn.CTCLoss(blank=BLANK_ID, zero_infinity=True)
 
+        total_phases = len(CURRICULUM_STAGES)
         start_epoch = 1
         best_cer = float("inf")
         best_val_loss = float("inf")
         sched_steps = 0
-        current_phase = 1 if args.curriculum else 5
+        current_phase = 1 if args.curriculum else total_phases
         mastery_streak = 0
         total_audio_samples = 0
 
@@ -2431,11 +2739,11 @@ def run_training(
             sched_steps = int(ckpt.get("sched_steps", (start_epoch - 1) * args.steps_per_epoch))
             total_audio_samples = int(ckpt.get("total_audio_samples", 0))
             if unlimited_mode:
-                current_phase = int(ckpt.get("current_phase", 1 if args.curriculum else 5))
+                current_phase = int(ckpt.get("current_phase", 1 if args.curriculum else total_phases))
                 mastery_streak = int(ckpt.get("mastery_streak", 0))
             logger.info(
                 f"Resumed checkpoint '{args.checkpoint}' from epoch {start_epoch - 1} "
-                f"(phase {current_phase}/5, streak {mastery_streak}/{args.mastery_epochs}, "
+                f"(phase {current_phase}/{total_phases}, streak {mastery_streak}/{args.mastery_epochs}, "
                 f"best CER: {best_cer:.2%}, best val loss: {best_val_loss:.4f}, "
                 f"audio listened: {total_audio_samples / fe_cfg.sample_rate:,.1f}s)"
             )
@@ -2462,24 +2770,27 @@ def run_training(
                 ("Audio Front-End", f"{fe_cfg.sample_rate} Hz | FFT={fe_cfg.n_fft} | Hop={fe_cfg.hop_ms:.1f} ms | {fe_cfg.n_freq} bins (250–1250 Hz)"),
                 ("Streaming Window", f"Chunk={model_cfg.chunk_size} tok ({chunk_ms:.0f} ms) | Left Cache={model_cfg.left_chunks} chunks ({ctx_sec:.2f} s)"),
                 ("Schedule", schedule_desc),
-                ("Curriculum", "ON (5-phase mastery ramp)" if (args.curriculum and unlimited_mode) else ("ON (5-phase fixed ramp)" if args.curriculum else "OFF (Phase 5 from Epoch 1)")),
+                ("Curriculum", f"ON ({total_phases}-phase mastery ramp)" if (args.curriculum and unlimited_mode) else (f"ON ({total_phases}-phase fixed ramp)" if args.curriculum else f"OFF (Phase {total_phases} from Epoch 1)")),
                 ("Checkpoint Path", args.checkpoint),
             ],
         )
 
-        total_val_regular = args.val_samples * len(CHAPTER_BUCKETS)
+        total_val_regular = args.val_samples * 5
         logger.info(
-            f"Building fixed validation suite ({args.val_samples} samples/bucket × {len(CHAPTER_BUCKETS)} chapters "
-            f"= {total_val_regular} clips + 2 super-long 100-char clips)..."
+            f"Building fixed validation suite ({args.val_samples} samples/bucket × 5 chapters "
+            f"= {total_val_regular} clips + {args.val_long_samples} stream 100–500ch clips "
+            f"+ 2× 100ch clips; 10× 1000ch evals enabled in Phase {total_phases})..."
         )
         t_val_build = time.perf_counter()
         val_items = build_fixed_validation_set(
             frontend,
             samples_per_bucket=args.val_samples,
+            long_samples_per_bucket=args.val_long_samples,
             device=device,
             seed=2026,
             gen_batch_size=min(args.batch_size, 32),
         )
+        long1k_val_items: Optional[List[Dict[str, Any]]] = None
         logger.info(f"Validation suite ready ({len(val_items)} clips) in {time.perf_counter() - t_val_build:.2f}s.")
 
         emit(
@@ -2492,6 +2803,7 @@ def run_training(
                 "epochs": args.epochs,
                 "total_steps": total_steps,
                 "unlimited": unlimited_mode,
+                "total_phases": total_phases,
                 "mastery_loss": args.mastery_loss,
                 "mastery_epochs": args.mastery_epochs,
                 "checkpoint": args.checkpoint,
@@ -2525,13 +2837,40 @@ def run_training(
                 phase_idx, stage = get_stage_for_epoch(epoch, args.epochs, use_curriculum=args.curriculum)
                 current_phase = phase_idx
 
+            phase6_cap = args.phase6_batch_size if stage.max_batch_size is not None else None
+            eff_batch_size = min(args.batch_size, phase6_cap) if phase6_cap is not None else args.batch_size
+
+            if phase_idx == total_phases and long1k_val_items is None:
+                logger.info(f"Building 10× 1000-character streaming evaluation suite for Phase {total_phases}/{total_phases}...")
+                t_1k = time.perf_counter()
+                long1k_val_items = build_long1k_validation_set(frontend, device=device, seed=2026)
+                logger.info(f"10× 1000-char streaming eval suite ready in {time.perf_counter() - t_1k:.2f}s.")
+
             if stage.name != prev_stage_name:
                 log_banner(logger, f"CURRICULUM -> {stage.name}")
-                active_names = ", ".join(CHAPTER_BUCKETS[:phase_idx])
+                active_list = list(CHAPTER_BUCKETS[:phase_idx])
+                if phase_idx == total_phases:
+                    active_list.append("long1k")
+                active_names = ", ".join(active_list)
+                text_mode_desc = (
+                    "100% Arbitrary Random (0% ham bias)"
+                    if stage.text_mode == "pure_random"
+                    else (
+                        "Mixed Ham + Arbitrary Random across all 5 difficulty tiers"
+                        if stage.text_mode == "both"
+                        else "Mixed (random groups + callsigns + ham words)"
+                    )
+                )
+                seq_len_desc = (
+                    f"{stage.char_len_range[0]}–{stage.char_len_range[1]} chars/clip (batch={eff_batch_size})"
+                    if stage.char_len_range is not None
+                    else f"{stage.target_sec_range[0]:.1f}–{stage.target_sec_range[1]:.1f} s/clip (batch={eff_batch_size})"
+                )
                 log_kv_table(
                     logger,
                     [
-                        ("Text Mode", "100% Arbitrary Random (0% ham bias)" if stage.text_mode == "pure_random" else "Mixed (random groups + callsigns + ham words)"),
+                        ("Text Mode", text_mode_desc),
+                        ("Sequence Length", seq_len_desc),
                         ("WPM Range", f"{stage.wpm_range[0]:.0f} – {stage.wpm_range[1]:.0f} WPM"),
                         ("Pitch Range", f"{stage.pitch_range[0]:.0f} – {stage.pitch_range[1]:.0f} Hz"),
                         ("SNR Range", f"{stage.snr_range[0]:+.1f} to {stage.snr_range[1]:+.1f} dB"),
@@ -2581,7 +2920,7 @@ def run_training(
 
                 batch = batch_gen.next_batch(
                     stage=stage,
-                    batch_size=args.batch_size,
+                    batch_size=eff_batch_size,
                     frontend=frontend,
                     rng=epoch_rng,
                     device=device,
@@ -2647,7 +2986,7 @@ def run_training(
                     skip_note = f" │ Skipped {window_skipped}" if window_skipped > 0 else ""
 
                     if unlimited_mode:
-                        ep_str = f"Epoch {epoch:03d}/∞ (P{phase_idx}/5)"
+                        ep_str = f"Epoch {epoch:03d}/∞ (P{phase_idx}/{total_phases})"
                         eta_str = f"Elap {elapsed/60:4.1f}m"
                         eta_min = elapsed / 60.0
                     else:
@@ -2701,7 +3040,8 @@ def run_training(
             # --- End-of-epoch validation ---
             emit({"type": "validating", "epoch": epoch})
             val_t0 = time.perf_counter()
-            metrics = evaluate_validation(model, val_items, device, batch_size=args.batch_size)
+            eval_items = (val_items + long1k_val_items) if (phase_idx == total_phases and long1k_val_items is not None) else val_items
+            metrics = evaluate_validation(model, eval_items, device, batch_size=args.batch_size)
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             val_dt = time.perf_counter() - val_t0
@@ -2711,7 +3051,9 @@ def run_training(
             b_loss = metrics["bucket_loss"]
 
             # Active curriculum chapters = current chapter + all chapters before it
-            active_buckets = CHAPTER_BUCKETS[:phase_idx]
+            active_buckets: Tuple[str, ...] = CHAPTER_BUCKETS[:phase_idx]
+            if phase_idx == total_phases:
+                active_buckets = active_buckets + ("long1k",)
             active_losses = {b: b_loss[b] for b in active_buckets}
             active_max_loss = max(active_losses.values())
             chapter_gate_passed = all(v <= args.mastery_loss for v in active_losses.values())
@@ -2730,19 +3072,23 @@ def run_training(
                 f"EPOCH {epoch:03d} SUMMARY ({ep_dt:.1f}s train, {val_dt:.1f}s val) │ "
                 f"Val Loss: {metrics['loss']:.4f} │ Overall CER: {metrics['cer']:.2%}"
             )
+            l1k_cer_str = f" | Long1k {b_cer['long1k']:.2%}" if math.isfinite(b_cer["long1k"]) else ""
+            l1k_loss_str = f" | Long1k {b_loss['long1k']:.4f}" if math.isfinite(b_loss["long1k"]) else ""
             logger.info(
                 f"  CER  [Easy {b_cer['easy']:.2%} | Med {b_cer['med']:.2%} | Hard {b_cer['hard']:.2%} | "
-                f"Dead {b_cer['dead']:.2%} | Rand {b_cer['rand']:.2%} | Long100 {b_cer['long']:.2%}]"
+                f"Dead {b_cer['dead']:.2%} | Rand {b_cer['rand']:.2%} | Stream {b_cer['stream']:.2%} | "
+                f"Long100 {b_cer['long']:.2%}{l1k_cer_str}]"
             )
             logger.info(
                 f"  LOSS [Easy {b_loss['easy']:.4f} | Med {b_loss['med']:.4f} | Hard {b_loss['hard']:.4f} | "
-                f"Dead {b_loss['dead']:.4f} | Rand {b_loss['rand']:.4f} | Long100 {b_loss['long']:.4f}]"
+                f"Dead {b_loss['dead']:.4f} | Rand {b_loss['rand']:.4f} | Stream {b_loss['stream']:.4f} | "
+                f"Long100 {b_loss['long']:.4f}{l1k_loss_str}]"
             )
 
             if unlimited_mode:
                 gate_state = "PASS ✓" if chapter_gate_passed else "WAIT"
                 logger.info(
-                    f"  MASTERY P{phase_idx}/5 [{', '.join(active_buckets)}] │ "
+                    f"  MASTERY P{phase_idx}/{total_phases} [{', '.join(active_buckets)}] │ "
                     f"Max Active Loss: {active_max_loss:.4f} (target <= {args.mastery_loss:g}) │ "
                     f"Streak: {mastery_streak}/{args.mastery_epochs} ({gate_state})"
                 )
@@ -2752,13 +3098,19 @@ def run_training(
                     ref, pred, cer, loss_i, m = metrics["examples"][bucket_key]
                     snr_str = "clean" if m["snr_db"] is None else f"{m['snr_db']:+.1f}dB"
                     lp_str = f" | {m['num_long_pauses']}p" if m.get("num_long_pauses", 0) > 0 else ""
-                    len_str = f" | {len(ref)}ch" if bucket_key == "long" else ""
+                    len_str = f" | {len(ref)}ch" if bucket_key in ("stream", "long", "long1k") else ""
                     logger.info(
-                        f"  [{bucket_key.upper():<4}] {m['wpm_target']:4.1f} WPM | {m['pitch_hz']:6.1f} Hz | "
+                        f"  [{bucket_key.upper():<6}] {m['wpm_target']:4.1f} WPM | {m['pitch_hz']:6.1f} Hz | "
                         f"{m['noise_type']:<7} ({snr_str}{lp_str}{len_str}) | Loss={loss_i:.4f} | CER={cer:.1%}"
                     )
-                    logger.info(f"         TGT: {format_inline_text(ref)}")
-                    logger.info(f"         PRD: {format_inline_text(pred)}")
+                    ref_inline = format_inline_text(ref)
+                    pred_inline = format_inline_text(pred)
+                    if len(ref_inline) > 160:
+                        ref_inline = ref_inline[:160] + f" ... ({len(ref)}ch)"
+                    if len(pred_inline) > 160:
+                        pred_inline = pred_inline[:160] + f" ... ({len(pred)}ch)"
+                    logger.info(f"           TGT: {ref_inline}")
+                    logger.info(f"           PRD: {pred_inline}")
 
             improved = (metrics["cer"] < best_cer - 1e-6) or (
                 abs(metrics["cer"] - best_cer) <= 1e-6 and metrics["loss"] < best_val_loss
@@ -2799,9 +3151,9 @@ def run_training(
             if unlimited_mode and mastery_streak >= args.mastery_epochs:
                 if current_phase < len(CURRICULUM_STAGES):
                     logger.info(
-                        f"  ★★ PHASE {current_phase}/5 MASTERED "
+                        f"  ★★ PHASE {current_phase}/{total_phases} MASTERED "
                         f"(all active chapters <= {args.mastery_loss:g} for {args.mastery_epochs} epochs)! "
-                        f"Advancing to Phase {current_phase + 1}/5..."
+                        f"Advancing to Phase {current_phase + 1}/{total_phases}..."
                     )
                     current_phase += 1
                     mastery_streak = 0
@@ -2815,7 +3167,7 @@ def run_training(
                 else:
                     mastered_all = True
                     logger.info(
-                        f"  ★★★ ALL 5 CURRICULUM PHASES MASTERED "
+                        f"  ★★★ ALL {total_phases} CURRICULUM PHASES MASTERED "
                         f"(val loss <= {args.mastery_loss:g} for {args.mastery_epochs} consecutive epochs)!"
                     )
 
@@ -3120,7 +3472,9 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument("--train", action="store_true", help="Train on GPU/CPU using batched GPU morse_gen synthesis.")
     mode.add_argument("--decode-wav", type=str, metavar="PATH", help="Decode any length WAV file via streaming inference.")
     mode.add_argument("--verify", action="store_true", help="Run offline-vs-online parity test and CPU latency check.")
-    p.add_argument("--val-samples",type=int,default=100,help="Fixed validation samples PER difficulty chapter (5 chapters × N + 2 super-long 100-char clips; default: 100 -> 502 total).",)
+    p.add_argument("--val-samples", type=int, default=100, help="Fixed validation samples PER short difficulty chapter (5 chapters × N; default: 100).")
+    p.add_argument("--val-long-samples", type=int, default=25, help="Fixed 100–500 char validation samples for Chapter 6 'stream' bucket (default: 25).")
+    p.add_argument("--phase6-batch-size", type=int, default=4, help="Max batch size during Phase 6 (100–500 char clips; default: 4).")
 
     p.add_argument(
         "--gui",
@@ -3146,7 +3500,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=32, help="Batch size.")
     p.add_argument("--lr", type=float, default=2e-3, help="Peak learning rate.")
     p.add_argument("--num-workers", type=int, default=0, help="Unused (synthesis runs directly on GPU); kept for CLI compatibility.")
-    p.add_argument("--no-curriculum", dest="curriculum", action="store_false", help="Disable 5-phase curriculum (start on Phase 5).")
+    p.add_argument("--no-curriculum", dest="curriculum", action="store_false", help="Disable 6-phase curriculum (start on Phase 6).")
     p.set_defaults(curriculum=True)
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
 
