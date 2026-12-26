@@ -748,7 +748,10 @@ class StreamingMorseTransformer(nn.Module):
         return mask
 
     def forward(
-        self, spec: torch.Tensor, valid_lengths: Optional[torch.Tensor] = None
+        self,
+        spec: torch.Tensor,
+        valid_lengths: Optional[torch.Tensor] = None,
+        force_ckpt: bool = False,
     ) -> torch.Tensor:
         x, _, _ = self.stem(spec)
         B, T, _ = x.shape
@@ -756,8 +759,7 @@ class StreamingMorseTransformer(nn.Module):
         use_ckpt = (
             self.training
             and torch.is_grad_enabled()
-            and self.n_layers >= 16
-            and (B * T * T > 3_200_000)
+            and (force_ckpt or (self.n_layers >= 16 and (B * T * T > 9_000_000)))
         )
         for block in self.blocks:
             if use_ckpt:
@@ -973,7 +975,8 @@ def generate_gpu_batch(
     )
 
     specs, token_lengths = frontend.forward_batch(audio_b, lengths)
-    audio_sec = float(lengths.sum().item()) / float(frontend.cfg.sample_rate)
+    audio_samples = int(lengths.sum(dtype=torch.int64).item())
+    audio_sec = audio_samples / float(frontend.cfg.sample_rate)
 
     encoded = [encode_text(txt) for txt in clean_texts]
     flat_targets = [tok for seq in encoded for tok in seq]
@@ -988,6 +991,7 @@ def generate_gpu_batch(
         "texts": clean_texts,
         "metas": metas,
         "audio_sec": audio_sec,
+        "audio_samples": audio_samples,
     }
 
 _CHAR_DIT_LEN: Dict[str, int] = {
@@ -1095,7 +1099,8 @@ class BucketedBatchGenerator:
             return_meta=False,
         )
         specs, token_lengths = frontend.forward_batch(audio_b, lengths)
-        audio_sec = float(lengths.sum().item()) / float(frontend.cfg.sample_rate)
+        audio_samples = int(lengths.sum(dtype=torch.int64).item())
+        audio_sec = audio_samples / float(frontend.cfg.sample_rate)
 
         encoded = [encode_text(txt) for txt in clean_texts]
         flat_targets = [tok for seq in encoded for tok in seq]
@@ -1107,6 +1112,7 @@ class BucketedBatchGenerator:
             "texts": clean_texts,
             "metas": None,
             "audio_sec": audio_sec,
+            "audio_samples": audio_samples,
         }
 
 
@@ -1728,6 +1734,7 @@ class MorseTrainingGUI:
             ("val_loss", "VAL / ACTIVE MAX", "—", self.AMBER),
             ("best_cer", "BEST VAL CER", "—", self.GREEN),
             ("audio_rate", "THROUGHPUT", "— audio s/s", self.PURPLE),
+            ("audio_total", "AUDIO LISTENED", "0.0 s", self.ORANGE),
             ("eta", "SCHEDULE / LR", "—", self.TEXT),
         ]
         for col, (key, title, default, color) in enumerate(kpi_specs):
@@ -1928,6 +1935,12 @@ class MorseTrainingGUI:
     def _vis_char(ch: str) -> str:
         return "↵" if ch == "\n" else ch
 
+    @staticmethod
+    def _format_audio_total(total_sec: float) -> str:
+        if total_sec < 3600.0:
+            return f"{total_sec:,.1f} s"
+        return f"{total_sec:,.0f} s ({total_sec / 3600.0:,.1f}h)"
+
     def _insert_tagged_runs(self, runs: List[Tuple[str, str]]) -> None:
         if not runs:
             return
@@ -2053,6 +2066,7 @@ class MorseTrainingGUI:
                         f"{mode_txt}  │  Batch {ev['batch_size']}  │  Ckpt: {ev['checkpoint']}"
                     )
                     self.kpi_vars["epoch"].set("0 / ∞" if self.unlimited_mode else f"0 / {self.total_epochs}")
+                    self.kpi_vars["audio_total"].set(self._format_audio_total(ev.get("total_audio_sec", 0.0)))
                     self.status_badge.configure(text="TRAINING", fg=self.GREEN)
                     if self.unlimited_mode:
                         self.loss_chart.add_hline(self.mastery_loss, f"target ≤ {self.mastery_loss:g}", self.GREEN)
@@ -2077,6 +2091,7 @@ class MorseTrainingGUI:
                     self.kpi_vars["epoch"].set(f"{ep} / ∞" if self.unlimited_mode else f"{ep} / {self.total_epochs}")
                     self.kpi_vars["train_loss"].set(f"{ev['loss']:.4f}" if ev["loss"] < 0.1 else f"{ev['loss']:.3f}")
                     self.kpi_vars["audio_rate"].set(f"{ev['audio_rate']:,.0f} s/s")
+                    self.kpi_vars["audio_total"].set(self._format_audio_total(ev["total_audio_sec"]))
                     if self.unlimited_mode:
                         self.kpi_vars["eta"].set(f"P{self.current_phase}/5 │ {ev['lr']:.1e}")
                     else:
@@ -2131,6 +2146,8 @@ class MorseTrainingGUI:
                     self._training_finished = True
                     stopped = ev.get("stopped", False)
                     mastered = ev.get("mastered", False)
+                    if "total_audio_sec" in ev:
+                        self.kpi_vars["audio_total"].set(self._format_audio_total(ev["total_audio_sec"]))
                     if mastered:
                         self.progress["value"] = 100.0
                         self.status_badge.configure(text="MASTERED ✓", fg=self.GREEN)
@@ -2290,6 +2307,7 @@ def save_checkpoint(
     current_phase: int,
     mastery_streak: int,
     unlimited: bool,
+    total_audio_samples: int = 0,
 ) -> None:
     torch.save(
         {
@@ -2307,6 +2325,7 @@ def save_checkpoint(
             "current_phase": current_phase,
             "mastery_streak": mastery_streak,
             "unlimited": unlimited,
+            "total_audio_samples": int(total_audio_samples),
         },
         path,
     )
@@ -2387,6 +2406,7 @@ def run_training(
         sched_steps = 0
         current_phase = 1 if args.curriculum else 5
         mastery_streak = 0
+        total_audio_samples = 0
 
         if args.resume and os.path.exists(args.checkpoint):
             ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
@@ -2409,13 +2429,15 @@ def run_training(
             best_cer = float(ckpt.get("best_cer", float("inf")))
             best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
             sched_steps = int(ckpt.get("sched_steps", (start_epoch - 1) * args.steps_per_epoch))
+            total_audio_samples = int(ckpt.get("total_audio_samples", 0))
             if unlimited_mode:
                 current_phase = int(ckpt.get("current_phase", 1 if args.curriculum else 5))
                 mastery_streak = int(ckpt.get("mastery_streak", 0))
             logger.info(
                 f"Resumed checkpoint '{args.checkpoint}' from epoch {start_epoch - 1} "
                 f"(phase {current_phase}/5, streak {mastery_streak}/{args.mastery_epochs}, "
-                f"best CER: {best_cer:.2%}, best val loss: {best_val_loss:.4f})"
+                f"best CER: {best_cer:.2%}, best val loss: {best_val_loss:.4f}, "
+                f"audio listened: {total_audio_samples / fe_cfg.sample_rate:,.1f}s)"
             )
 
         n_params = sum(p.numel() for p in model.parameters())
@@ -2473,6 +2495,7 @@ def run_training(
                 "mastery_loss": args.mastery_loss,
                 "mastery_epochs": args.mastery_epochs,
                 "checkpoint": args.checkpoint,
+                "total_audio_sec": total_audio_samples / float(fe_cfg.sample_rate),
             }
         )
 
@@ -2570,11 +2593,20 @@ def run_training(
                 tgt_lens = batch["target_lengths"]
 
                 optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = model(specs, valid_lengths=tok_lens)
-                    loss = compute_ctc_and_dead_air_loss(logits, tok_lens, targets, tgt_lens, ctc_loss_fn)
-
-                scaler.scale(loss).backward()
+                logits = loss = None
+                try:
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        logits = model(specs, valid_lengths=tok_lens)
+                        loss = compute_ctc_and_dead_air_loss(logits, tok_lens, targets, tgt_lens, ctc_loss_fn)
+                    scaler.scale(loss).backward()
+                except torch.cuda.OutOfMemoryError:
+                    logits = loss = None
+                    optimizer.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        logits = model(specs, valid_lengths=tok_lens, force_ckpt=True)
+                        loss = compute_ctc_and_dead_air_loss(logits, tok_lens, targets, tgt_lens, ctc_loss_fn)
+                    scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0))
 
@@ -2602,6 +2634,7 @@ def run_training(
                     window_grad += grad_norm
                     window_finite_grads += 1
                 window_audio_sec += float(batch["audio_sec"])
+                total_audio_samples += int(batch["audio_samples"])
                 window_steps += 1
 
                 if step_in_epoch % args.log_every == 0 or step_in_epoch == args.steps_per_epoch:
@@ -2643,6 +2676,7 @@ def run_training(
                             "grad": avg_grad,
                             "lr": lr_now,
                             "audio_rate": audio_rate,
+                            "total_audio_sec": total_audio_samples / float(fe_cfg.sample_rate),
                             "eta_min": eta_min,
                         }
                     )
@@ -2659,7 +2693,7 @@ def run_training(
                 save_checkpoint(
                     last_path, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
                     model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
-                    current_phase, mastery_streak, unlimited_mode,
+                    current_phase, mastery_streak, unlimited_mode, total_audio_samples,
                 )
                 logger.info(f"Training stopped early — saved checkpoint -> '{last_path}'")
                 break
@@ -2735,7 +2769,7 @@ def run_training(
                 save_checkpoint(
                     args.checkpoint, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
                     model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
-                    current_phase, mastery_streak, unlimited_mode,
+                    current_phase, mastery_streak, unlimited_mode, total_audio_samples,
                 )
                 logger.info(
                     f"  ★ New best checkpoint saved -> '{args.checkpoint}' "
@@ -2789,7 +2823,7 @@ def run_training(
             save_checkpoint(
                 last_path, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
                 model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
-                current_phase, mastery_streak, unlimited_mode,
+                current_phase, mastery_streak, unlimited_mode, total_audio_samples,
             )
             logger.info("─" * 80)
 
@@ -2809,6 +2843,7 @@ def run_training(
                 "mastered": mastered_all,
                 "total_min": total_min,
                 "best_cer": best_cer,
+                "total_audio_sec": total_audio_samples / float(fe_cfg.sample_rate),
             }
         )
     except Exception as exc:
