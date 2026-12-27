@@ -130,8 +130,8 @@ DIGITS = list("0123456789")
 ALPHANUM = LETTERS + DIGITS
 PUNCT = list(".,?/=+-'!")
 
-CHAPTER_BUCKETS: Tuple[str, ...] = ("easy", "med", "hard", "dead", "rand", "stream")
-ALL_VAL_BUCKETS: Tuple[str, ...] = ("easy", "med", "hard", "dead", "rand", "stream", "long", "long1k")
+CHAPTER_BUCKETS: Tuple[str, ...] = ("easy", "single", "med", "hard", "dead", "rand", "stream")
+ALL_VAL_BUCKETS: Tuple[str, ...] = ("easy", "single", "med", "hard", "dead", "rand", "stream", "long", "long1k")
 
 
 def generate_mixed_text(rng: np.random.Generator, target_chars: int) -> str:
@@ -257,12 +257,71 @@ def generate_exact_length_text(
     return "".join(chars)
 
 
+def generate_single_lead_text(rng: np.random.Generator, target_chars: int) -> str:
+    """
+    Chapter 2 generator: ALWAYS starts with 1 character + space + more characters,
+    and packs frequent single-character words (~45%) throughout the rest of the sequence.
+    """
+    target_chars = max(4, int(target_chars))
+    pool = ALPHANUM + PUNCT
+    first_pool = ALPHANUM if rng.random() < 0.85 else pool
+    parts: List[str] = [str(rng.choice(first_pool))]
+    cur_len = 1
+
+    # ~25% of sequences open with two consecutive 1-char words (e.g. "J 2 06IRV ...")
+    if target_chars >= 6 and rng.random() < 0.25:
+        parts.append(str(rng.choice(first_pool)))
+        cur_len += 2
+
+    first_followup = True
+    while cur_len < target_chars:
+        rem = target_chars - cur_len - 1  # space + token
+        if rem <= 0:
+            break
+        if (not first_followup) and (rem == 1 or rng.random() < 0.45):
+            tok_pool = ALPHANUM if rng.random() < 0.80 else pool
+            token = str(rng.choice(tok_pool))
+        else:
+            kind = str(rng.choice(["random_group", "words", "callsigns"], p=[0.55, 0.25, 0.20]))
+            if kind == "words":
+                cands = [w for w in COMMON_WORDS if len(w) >= 2]
+                token = str(rng.choice(cands))
+            elif kind == "callsigns":
+                prefix = "".join(rng.choice(LETTERS, size=int(rng.integers(1, 3))))
+                digit = str(rng.integers(0, 10))
+                suffix = "".join(rng.choice(LETTERS, size=int(rng.integers(1, 4))))
+                token = f"{prefix}{digit}{suffix}"
+            else:
+                grp_len = int(rng.integers(2, 7))
+                g_pool = ALPHANUM + (PUNCT if rng.random() < 0.25 else [])
+                token = "".join(rng.choice(g_pool, size=grp_len))
+            if len(token) > rem and rem >= 2:
+                token = token[:rem]
+        parts.append(token)
+        cur_len += len(token) + 1
+        first_followup = False
+
+    text = " ".join(parts).strip()
+    if len(text) > target_chars:
+        text = text[:target_chars].rstrip()
+    if len(text) < 3 or text[1] != " ":
+        ch1 = str(rng.choice(ALPHANUM))
+        rest = "".join(rng.choice(ALPHANUM, size=max(2, target_chars - 2)))
+        text = f"{ch1} {rest}"
+    return text
+
+
 def generate_text_for_mode(rng: np.random.Generator, target_chars: int, text_mode: str) -> str:
+    if text_mode == "single_lead":
+        return generate_single_lead_text(rng, target_chars)
     if text_mode == "pure_random":
         return generate_arbitrary_random_text(rng, target_chars)
     if text_mode == "both":
-        if rng.random() < 0.50:
+        r = rng.random()
+        if r < 0.45:
             return generate_arbitrary_random_text(rng, target_chars)
+        if r < 0.65:
+            return generate_single_lead_text(rng, target_chars)
         return generate_mixed_text(rng, target_chars)
     return generate_mixed_text(rng, target_chars)
 
@@ -834,7 +893,8 @@ class StreamingMorseTransformer(nn.Module):
         self.chunk_size = chunk_size
         self.left_chunks = left_chunks
         self.n_layers = n_layers
-        max_pos = max(max_offline_tokens, chunk_size * (left_chunks + 1))
+        # Pre-allocate 65,536 RoPE positions (~4 MB) so cos/sin buffers never resize and invalidate torch.compile guards
+        max_pos = max(max_offline_tokens, 65536, chunk_size * (left_chunks + 1))
         self.rope = RotaryEmbedding(d_model // n_heads, max_window=max_pos)
 
         self.stem = CausalCNNStem(n_freq=n_freq, d_model=d_model, channels=32)
@@ -922,23 +982,17 @@ class StreamingMorseTransformer(nn.Module):
         window_thresh = max(1024, (self.left_chunks + 2) * self.chunk_size)
         if T > window_thresh:
             attn_mask = self._build_window_mask(B, T, valid_lengths, x.device)
-            use_ckpt = (
-                self.training
-                and torch.is_grad_enabled()
-                and (force_ckpt or (B * T * self.n_layers > 500_000))
-            )
+            # Always checkpoint long streaming sequences (>1024 tok) during training:
+            # prevents 4GB VRAM OOMs and eliminates symbolic B*T*n_layers Dynamo recompile guards.
+            use_ckpt = self.training and torch.is_grad_enabled()
         else:
             attn_mask = self._build_offline_mask(T, valid_lengths, x.device)
-            use_ckpt = (
-                self.training
-                and torch.is_grad_enabled()
-                and (force_ckpt or (self.n_layers >= 16 and (B * T * T > 15_000_000)))
-            )
-        # Pre-convert bool mask to additive float mask ONCE (avoids 16x per-layer conversion & unlocks fastest cuDNN FMHA)
+            use_ckpt = self.training and torch.is_grad_enabled() and force_ckpt
+        # Pre-convert bool mask to additive float mask ONCE (in-place to halve peak VRAM)
         if x.is_cuda and attn_mask.dtype == torch.bool:
-            attn_mask = torch.zeros(attn_mask.shape, dtype=x.dtype, device=x.device).masked_fill(
-                ~attn_mask, float("-inf")
-            )
+            float_mask = torch.zeros(attn_mask.shape, dtype=x.dtype, device=x.device)
+            float_mask.masked_fill_(~attn_mask, float("-inf"))
+            attn_mask = float_mask
         rope_cos, rope_sin = self.rope.get_cos_sin(0, T, x.dtype)
         for block in self.blocks:
             if use_ckpt:
@@ -1034,7 +1088,22 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         text_mode="mixed",
     ),
     CurriculumStage(
-        name="Phase 2: Generalization (Speed, Pitch & Fading)",
+        name="Phase 2: Leading 1-Char & Frequent Single-Char Words",
+        wpm_range=(12.0, 30.0),
+        pitch_range=(450.0, 950.0),
+        snr_range=(10.0, 26.0),
+        noise_types=("none", "white", "pink"),
+        p_speed_dev=0.25,
+        p_drift=0.15,
+        p_farnsworth=0.0,
+        long_pause_prob=0.0,
+        pad_sec=(0.15, 0.40),
+        p_dead_air=0.0,
+        target_sec_range=(3.0, 7.5),
+        text_mode="single_lead",
+    ),
+    CurriculumStage(
+        name="Phase 3: Generalization (Speed, Pitch & Fading)",
         wpm_range=(10.0, 34.0),
         pitch_range=(400.0, 1100.0),
         snr_range=(4.0, 22.0),
@@ -1049,7 +1118,7 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         text_mode="mixed",
     ),
     CurriculumStage(
-        name="Phase 3: Hard Mode (Low SNR, Crackle & Full Drift)",
+        name="Phase 4: Hard Mode (Low SNR, Crackle & Full Drift)",
         wpm_range=(6.0, 42.0),
         pitch_range=(300.0, 1200.0),
         snr_range=(-6.0, 18.0),
@@ -1064,7 +1133,7 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         text_mode="mixed",
     ),
     CurriculumStage(
-        name="Phase 4: Dead Air, Long Pauses & Real-World CW",
+        name="Phase 5: Dead Air, Long Pauses & Real-World CW",
         wpm_range=(6.0, 42.0),
         pitch_range=(300.0, 1200.0),
         snr_range=(-6.0, 18.0),
@@ -1081,7 +1150,7 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         text_mode="mixed",
     ),
     CurriculumStage(
-        name="Phase 5: Arbitrary Random Sequences, Spaces & Dead Air",
+        name="Phase 6: Arbitrary Random Sequences, Spaces & Dead Air",
         wpm_range=(6.0, 42.0),
         pitch_range=(300.0, 1200.0),
         snr_range=(-6.0, 18.0),
@@ -1098,7 +1167,7 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         text_mode="pure_random",
     ),
     CurriculumStage(
-        name="Phase 6: Long Streaming Sequences (100–500 Chars, All Difficulties & Mixed/Random)",
+        name="Phase 7: Long Streaming Sequences (100–500 Chars, All Difficulties & Mixed/Random)",
         wpm_range=(6.0, 42.0),
         pitch_range=(300.0, 1200.0),
         snr_range=(-6.0, 18.0),
@@ -1117,6 +1186,26 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         difficulty_mix=True,
         max_batch_size=4,
     ),
+    CurriculumStage(
+        name="Phase 8: Final Challenge (All Chapters, Mixed Lengths & Full Validation Suite)",
+        wpm_range=(6.0, 42.0),
+        pitch_range=(300.0, 1200.0),
+        snr_range=(-6.0, 18.0),
+        noise_types=("none", "white", "pink", "brown", "crackle", "qsb", "mixed"),
+        p_speed_dev=0.75,
+        p_drift=0.60,
+        p_farnsworth=0.25,
+        long_pause_prob=0.15,
+        long_pause_sec=(1.5, 4.0),
+        pad_sec=(0.15, 2.5),
+        p_dead_air=0.08,
+        empty_duration_sec=(1.5, 5.0),
+        target_sec_range=(3.0, 90.0),
+        text_mode="both",
+        char_len_range=(15, 350),
+        difficulty_mix=True,
+        max_batch_size=4,
+    ),
 ]
 
 
@@ -1124,17 +1213,21 @@ def get_stage_for_epoch(epoch: int, total_epochs: int, use_curriculum: bool) -> 
     if not use_curriculum:
         return len(CURRICULUM_STAGES), CURRICULUM_STAGES[-1]
     frac = (epoch - 1) / max(1, total_epochs)
-    if frac < 0.12:
+    if frac < 0.08:
         return 1, CURRICULUM_STAGES[0]
-    if frac < 0.28:
+    if frac < 0.18:
         return 2, CURRICULUM_STAGES[1]
-    if frac < 0.46:
+    if frac < 0.30:
         return 3, CURRICULUM_STAGES[2]
-    if frac < 0.64:
+    if frac < 0.44:
         return 4, CURRICULUM_STAGES[3]
-    if frac < 0.82:
+    if frac < 0.58:
         return 5, CURRICULUM_STAGES[4]
-    return 6, CURRICULUM_STAGES[5]
+    if frac < 0.72:
+        return 6, CURRICULUM_STAGES[5]
+    if frac < 0.86:
+        return 7, CURRICULUM_STAGES[6]
+    return 8, CURRICULUM_STAGES[7]
 
 
 def _sample_clip_params(
@@ -1167,7 +1260,7 @@ def _sample_clip_params(
     texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths = [], [], [], [], [], [], [], []
     lo_ch, hi_ch = stage.char_len_range if stage.char_len_range is not None else (100, 500)
     for _ in range(count):
-        tier = int(rng.integers(0, 5))
+        tier = int(rng.integers(0, 6))
         src = CURRICULUM_STAGES[tier]
         wpm = float(rng.uniform(*src.wpm_range))
         pitch = float(rng.uniform(*src.pitch_range))
@@ -1176,11 +1269,30 @@ def _sample_clip_params(
         sdev = bool(rng.random() < src.p_speed_dev)
         drift = bool(rng.random() < src.p_drift)
         fw = bool(rng.random() < src.p_farnsworth)
-        if stage.p_dead_air > 0.0 and tier >= 3 and rng.random() < stage.p_dead_air:
+        if stage.p_dead_air > 0.0 and tier >= 4 and rng.random() < stage.p_dead_air:
             txt = ""
         else:
-            n_chars = int(rng.integers(lo_ch, hi_ch + 1))
-            clip_mode = "pure_random" if tier == 4 else stage.text_mode
+            if lo_ch < 100 < hi_ch:
+                # Final Challenge: balance short/medium chapter lengths (15–100ch) with long streaming lengths (100–350ch)
+                if rng.random() < 0.55:
+                    n_chars = int(rng.integers(lo_ch, 101))
+                else:
+                    n_chars = int(rng.integers(100, hi_ch + 1))
+            else:
+                n_chars = int(rng.integers(lo_ch, hi_ch + 1))
+            # Respect stage.target_sec_range[1] so 6 WPM + Farnsworth clips don't grow to 20+ minutes and OOM 4GB VRAM
+            max_sec = float(stage.target_sec_range[1])
+            fw_mult = 2.0 if fw else 1.0
+            est_sec_per_char = (6.5 + 3.5 * fw_mult) * (1.2 / max(wpm, 1.0))
+            max_chars_for_dur = max(25, int(max_sec / max(est_sec_per_char, 1e-3)))
+            if n_chars > max_chars_for_dur:
+                n_chars = max_chars_for_dur
+            if tier == 1:
+                clip_mode = "single_lead"
+            elif tier == 5:
+                clip_mode = "pure_random"
+            else:
+                clip_mode = stage.text_mode
             txt = generate_text_for_mode(rng, target_chars=n_chars, text_mode=clip_mode)
         texts.append(txt)
         pitches.append(pitch)
@@ -1411,7 +1523,22 @@ class BucketedBatchGenerator:
             items.append((est_sec, texts[i], pitches[i], wpms[i], snrs[i], noise_types[i], speed_devs[i], drifts[i], farnsworths[i]))
 
         items.sort(key=lambda row: row[0])
-        buckets = [items[k : k + batch_size] for k in range(0, n, batch_size)]
+        if stage.char_len_range is not None:
+            # Budget total audio seconds per batch (<=180s ≈ 7,500 tokens) to prevent 4GB OOM & WDDM thrashing
+            max_batch_sec = 180.0
+            buckets = []
+            pos = 0
+            while pos < n:
+                end = pos + 1
+                while end < n and (end - pos) < batch_size:
+                    cand_max_dur = items[end][0]
+                    if (end - pos + 1) * cand_max_dur > max_batch_sec:
+                        break
+                    end += 1
+                buckets.append(items[pos:end])
+                pos = end
+        else:
+            buckets = [items[k : k + batch_size] for k in range(0, n, batch_size)]
         order = rng.permutation(len(buckets)).tolist()
         self._pending = [buckets[idx] for idx in order]
 
@@ -1563,40 +1690,43 @@ def build_fixed_validation_set(
     device: torch.device = torch.device("cpu"),
     seed: int = 2026,
     gen_batch_size: int = 32,
+    char_len_range: Tuple[int, int] = (50, 100),
 ) -> List[Dict[str, Any]]:
     """
     Builds deterministic validation suite:
-      - `samples_per_bucket` clips for EACH of the 5 curriculum chapters
+      - `samples_per_bucket` clips (50–100 chars by default) for EACH of the 5 curriculum chapters
         (easy/med/hard/dead/rand -> 5 * samples_per_bucket clips)
       - PLUS 2 super-long 100-character stress tests (`long` bucket)
-    Synthesizes in mini-batches of `gen_batch_size` to avoid GPU VRAM spikes.
+    Synthesizes in small mini-batches to avoid GPU VRAM spikes on 4GB GPUs.
     """
     rng = np.random.default_rng(seed)
     buckets = [
         ("easy", CURRICULUM_STAGES[0]),
-        ("med", CURRICULUM_STAGES[1]),
-        ("hard", CURRICULUM_STAGES[2]),
-        ("dead", CURRICULUM_STAGES[3]),
-        ("rand", CURRICULUM_STAGES[4]),
+        ("single", CURRICULUM_STAGES[1]),
+        ("med", CURRICULUM_STAGES[2]),
+        ("hard", CURRICULUM_STAGES[3]),
+        ("dead", CURRICULUM_STAGES[4]),
+        ("rand", CURRICULUM_STAGES[5]),
     ]
     count_per_bucket = max(1, int(samples_per_bucket))
     chunk_bs = max(1, int(gen_batch_size))
+    lo_ch = max(1, int(char_len_range[0]))
+    hi_ch = max(lo_ch, int(char_len_range[1]))
 
     val_items: List[Dict[str, Any]] = []
     for bucket_name, stage in buckets:
-        val_stage = stage
+        stage_kwargs = {**asdict(stage), "char_len_range": (lo_ch, hi_ch)}
         if bucket_name == "dead":
-            val_stage = CurriculumStage(
-                **{**asdict(stage), "p_dead_air": 0.25, "long_pause_prob": 0.35}
-            )
+            stage_kwargs.update({"p_dead_air": 0.25, "long_pause_prob": 0.20})
         elif bucket_name == "rand":
-            val_stage = CurriculumStage(
-                **{**asdict(stage), "p_dead_air": 0.15, "long_pause_prob": 0.30}
-            )
+            stage_kwargs.update({"p_dead_air": 0.15, "long_pause_prob": 0.18})
+        val_stage = CurriculumStage(**stage_kwargs)
 
+        # Keep synthesis batches small for 50–100ch clips (especially 6 WPM buckets) to fit 4GB VRAM
+        bucket_bs = min(chunk_bs, 4 if val_stage.wpm_range[0] < 10.0 else 8)
         remaining = count_per_bucket
         while remaining > 0:
-            cur_bs = min(chunk_bs, remaining)
+            cur_bs = min(bucket_bs, remaining)
             batch = generate_gpu_batch(
                 stage=val_stage,
                 batch_size=cur_bs,
@@ -1613,18 +1743,22 @@ def build_fixed_validation_set(
                 t_mel = int(tok_lens_cpu[i].item()) * 2
                 spec_i = specs_cpu[i, :, :, :t_mel].clone()
                 text_i = batch["texts"][i]
+                meta_i = dict(batch["metas"][i])
+                meta_i["char_len"] = len(text_i)
                 val_items.append(
                     {
                         "spec": spec_i,
                         "targets": torch.tensor(encode_text(text_i), dtype=torch.long),
                         "text": text_i,
-                        "meta": batch["metas"][i],
+                        "meta": meta_i,
                         "bucket": bucket_name,
                         "streaming_eval": False,
                     }
                 )
             remaining -= cur_bs
             del batch, specs_cpu, tok_lens_cpu
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
     # --- Add 2 super-long 100-character stress tests ("long" bucket) ---
     long_specs = [
@@ -1689,18 +1823,18 @@ def build_fixed_validation_set(
             }
         )
 
-    # --- Chapter 6 ("stream" bucket): 100–500 char clips across all difficulties & text modes ---
+    # --- Chapter 7 ("stream" bucket): 100–500 char clips across all difficulties & text modes ---
     stream_count = max(5, int(long_samples_per_bucket))
-    stream_stage = CURRICULUM_STAGES[5]
+    stream_stage = CURRICULUM_STAGES[6]
     stream_lengths = np.linspace(100, 500, num=stream_count, dtype=int).tolist()
     rng.shuffle(stream_lengths)
-    stream_bs = max(1, min(chunk_bs, 4))
+    stream_bs = 1
 
     for s_start in range(0, stream_count, stream_bs):
         sub_lens = stream_lengths[s_start : s_start + stream_bs]
         s_texts, s_pitches, s_wpms, s_snrs, s_nts, s_sdevs, s_drifts, s_fws = [], [], [], [], [], [], [], []
         for j, ch_len in enumerate(sub_lens):
-            tier = (s_start + j) % 5
+            tier = (s_start + j) % 6
             src = CURRICULUM_STAGES[tier]
             s_wpms.append(float(rng.uniform(*src.wpm_range)))
             s_pitches.append(float(rng.uniform(*src.pitch_range)))
@@ -1710,8 +1844,13 @@ def build_fixed_validation_set(
             s_sdevs.append(bool(rng.random() < src.p_speed_dev))
             s_drifts.append(bool(rng.random() < src.p_drift))
             s_fws.append(bool(rng.random() < src.p_farnsworth))
-            t_mode = "pure_random" if (tier == 4 or ((s_start + j) % 2 == 1)) else "mixed"
-            n_pauses = max(2, ch_len // 100) if tier >= 3 else max(1, ch_len // 180)
+            if tier == 1:
+                t_mode = "single_lead"
+            elif tier == 5 or ((s_start + j) % 2 == 1):
+                t_mode = "pure_random"
+            else:
+                t_mode = "mixed"
+            n_pauses = max(2, ch_len // 100) if tier >= 4 else max(1, ch_len // 180)
             s_texts.append(generate_exact_length_text(rng, exact_len=int(ch_len), text_mode=t_mode, n_pauses=n_pauses))
 
         audio_b, lengths, clean_texts, metas = generate_morse_batch(
@@ -2113,6 +2252,7 @@ class MorseTrainingGUI:
     ORANGE = "#fb923c"
     TEAL = "#2dd4bf"
     ROSE = "#fb7185"
+    LIME = "#a3e635"
 
     def __init__(
         self,
@@ -2290,6 +2430,7 @@ class MorseTrainingGUI:
         )
         self.cer_chart.add_series("overall", "All", "#f8fafc", width=2.5, dots=True)
         self.cer_chart.add_series("easy", "Easy", self.GREEN, width=1.4)
+        self.cer_chart.add_series("single", "1-Ch", self.LIME, width=1.4)
         self.cer_chart.add_series("med", "Med", self.CYAN, width=1.4)
         self.cer_chart.add_series("hard", "Hard", self.AMBER, width=1.4)
         self.cer_chart.add_series("dead", "Dead", self.PURPLE, width=1.4)
@@ -2323,7 +2464,7 @@ class MorseTrainingGUI:
         fbar.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
 
         for b_key, b_lbl in [
-            ("all", "All"), ("easy", "Easy"), ("med", "Med"),
+            ("all", "All"), ("easy", "Easy"), ("single", "1-Ch"), ("med", "Med"),
             ("hard", "Hard"), ("dead", "Dead"), ("rand", "Rand"),
             ("stream", "Stream"), ("long", "Long 100"), ("long1k", "Long 1k"),
         ]:
@@ -2381,6 +2522,7 @@ class MorseTrainingGUI:
         self.val_text.tag_config("label", foreground="#94a3b8", font=("Consolas", 9, "bold"))
         self.val_text.tag_config("sep", foreground="#1e293b")
         self.val_text.tag_config("b_easy", foreground="#4ade80", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("b_single", foreground="#a3e635", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_med", foreground="#38bdf8", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_hard", foreground="#fbbf24", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_dead", foreground="#c084fc", font=("Consolas", 8, "bold"))
@@ -2637,20 +2779,37 @@ class MorseTrainingGUI:
                     needs_chart_redraw = True
 
                     self.latest_val_results = ev["results"]
-                    l1k_str = f", Long1k {ev['bucket_cer']['long1k']:.1%}" if math.isfinite(ev["bucket_cer"]["long1k"]) else ""
-                    self.val_title_var.set(
-                        f"LIVE VALIDATION — Epoch {ep:02d} (CER {ev['cer']:.2%}, Stream {ev['bucket_cer']['stream']:.1%}, "
-                        f"Long100 {ev['bucket_cer']['long']:.1%}{l1k_str})"
-                    )
+                    b_cer = ev["bucket_cer"]
+                    b_loss = ev["bucket_loss"]
+                    active_bks = ev.get("active_buckets", ())
+                    is_final = bool(ev.get("is_final_challenge", False))
+                    if is_final:
+                        l1k_str = f", Long1k {b_cer['long1k']:.1%}" if math.isfinite(b_cer["long1k"]) else ""
+                        st_str = f", Stream {b_cer['stream']:.1%}" if math.isfinite(b_cer["stream"]) else ""
+                        l100_str = f", Long100 {b_cer['long']:.1%}" if math.isfinite(b_cer["long"]) else ""
+                        self.val_title_var.set(
+                            f"LIVE VALIDATION — Epoch {ep:02d} [FINAL CHALLENGE] (CER {ev['cer']:.2%}{st_str}{l100_str}{l1k_str})"
+                        )
+                    else:
+                        act_tag = ", ".join(b.upper() for b in active_bks) if active_bks else "ACTIVE"
+                        self.val_title_var.set(
+                            f"LIVE VALIDATION — Epoch {ep:02d} [Chapter: {act_tag}] (CER {ev['cer']:.2%}, Loss {ev['loss']:.4f})"
+                        )
                     self._render_validation_list()
 
                     star = " ★ Best" if ev["improved"] else ""
-                    b_loss = ev["bucket_loss"]
-                    l1k_loss_str = f" | L1k {b_loss['long1k']:.4f}" if math.isfinite(b_loss["long1k"]) else ""
+                    short_labels = [
+                        ("easy", "E"), ("single", "1C"), ("med", "M"), ("hard", "H"),
+                        ("dead", "D"), ("rand", "R"), ("stream", "S"), ("long", "L100"), ("long1k", "L1k"),
+                    ]
+                    loss_parts = [
+                        f"{lbl} {b_loss[k]:.4f}"
+                        for k, lbl in short_labels
+                        if math.isfinite(b_loss.get(k, float("nan")))
+                    ]
+                    loss_str = " | ".join(loss_parts) if loss_parts else f"{ev['loss']:.4f}"
                     self.footer_var.set(
-                        f"Ep {ep:02d} ({ev['ep_dt']:.1f}s) │ Loss [E {b_loss['easy']:.4f} | M {b_loss['med']:.4f} | "
-                        f"H {b_loss['hard']:.4f} | D {b_loss['dead']:.4f} | R {b_loss['rand']:.4f} | "
-                        f"S {b_loss['stream']:.4f} | L100 {b_loss['long']:.4f}{l1k_loss_str}] │ ActiveMax {act_max:.4f}{star}"
+                        f"Ep {ep:02d} ({ev['ep_dt']:.1f}s) │ Loss [{loss_str}] │ ActiveMax {act_max:.4f}{star}"
                     )
 
                 elif etype == "done":
@@ -2745,7 +2904,9 @@ def evaluate_validation(
         elif bucket in ("dead", "rand") and ("\n" not in examples[bucket][0]) and ("\n" in ref):
             examples[bucket] = (ref, pred, cer, loss_val, item["meta"])
 
-    def eval_batched_group(group_items: List[Dict[str, Any]], max_bs: int) -> None:
+    def eval_batched_group(
+        group_items: List[Dict[str, Any]], max_bs: int, max_tokens: int = 8192
+    ) -> None:
         if not group_items:
             return
         indexed = sorted(
@@ -2753,8 +2914,17 @@ def evaluate_validation(
             key=lambda pair: pair[1]["spec"].size(-1),
         )
         decoded: List[Optional[Tuple[Dict[str, Any], str, float]]] = [None] * len(group_items)
-        for start in range(0, len(indexed), max_bs):
-            chunk_pairs = indexed[start : start + max_bs]
+        pos = 0
+        n_items = len(indexed)
+        while pos < n_items:
+            end = pos + 1
+            while end < n_items and (end - pos) < max_bs:
+                cand_max_tok = max(1, indexed[end][1]["spec"].size(-1) // 2)
+                if (end - pos + 1) * cand_max_tok > max_tokens:
+                    break
+                end += 1
+            chunk_pairs = indexed[pos:end]
+            pos = end
             slice_items = [it for _, it in chunk_pairs]
             batch = collate_val_items(slice_items)
             specs = batch["specs"].to(device, non_blocking=use_amp)
@@ -2775,9 +2945,9 @@ def evaluate_validation(
             assert entry is not None
             record_sample(*entry)
 
-    # Length-sorted batched evaluation for regular clips and 100–500ch stream clips
-    eval_batched_group(regular_items, max_bs=max(batch_size, 64))
-    eval_batched_group(stream_items, max_bs=max(1, min(batch_size, 4)))
+    # Length-sorted token-budgeted evaluation for 50–100ch regular clips and 100–500ch stream clips
+    eval_batched_group(regular_items, max_bs=max(1, min(batch_size, 32)), max_tokens=8192)
+    eval_batched_group(stream_items, max_bs=max(1, min(batch_size, 4)), max_tokens=8192)
 
     # Exact O(1)-memory streaming evaluation for super-long 100-char clips
     for item in long_items:
@@ -2793,11 +2963,11 @@ def evaluate_validation(
         record_sample(item, pred, loss_val)
 
     bucket_cer_mean = {
-        b: (float(np.mean(bucket_cers[b])) if bucket_cers[b] else (float("nan") if b == "long1k" else 1.0))
+        b: (float(np.mean(bucket_cers[b])) if bucket_cers[b] else float("nan"))
         for b in ALL_VAL_BUCKETS
     }
     bucket_loss_mean = {
-        b: (float(np.mean(bucket_losses[b])) if bucket_losses[b] else (float("nan") if b == "long1k" else float("inf")))
+        b: (float(np.mean(bucket_losses[b])) if bucket_losses[b] else float("nan"))
         for b in ALL_VAL_BUCKETS
     }
 
@@ -2828,6 +2998,7 @@ def save_checkpoint(
     unlimited: bool,
     total_audio_samples: int = 0,
 ) -> None:
+    tmp_path = path + ".tmp"
     torch.save(
         {
             "model_state": model.state_dict(),
@@ -2842,12 +3013,14 @@ def save_checkpoint(
             "best_val_loss": best_val_loss,
             "sched_steps": sched_steps,
             "current_phase": current_phase,
+            "num_phases": len(CURRICULUM_STAGES),
             "mastery_streak": mastery_streak,
             "unlimited": unlimited,
             "total_audio_samples": int(total_audio_samples),
         },
-        path,
+        tmp_path,
     )
+    os.replace(tmp_path, path)
 
 
 def run_training(
@@ -2962,12 +3135,47 @@ def run_training(
             if unlimited_mode:
                 current_phase = int(ckpt.get("current_phase", 1 if args.curriculum else total_phases))
                 mastery_streak = int(ckpt.get("mastery_streak", 0))
+                ckpt_num_phases = int(ckpt.get("num_phases", 6))
+                if args.start_phase is not None:
+                    new_phase = max(1, min(total_phases, int(args.start_phase)))
+                    if new_phase != current_phase:
+                        best_cer = float("inf")
+                        best_val_loss = float("inf")
+                    current_phase = new_phase
+                    mastery_streak = 0
+                    if plateau_sched is not None:
+                        plateau_sched.num_bad_epochs = 0
+                        plateau_sched.best = float("inf")
+                    rebound_lr = max(optimizer.param_groups[0]["lr"], args.lr * 0.5)
+                    for pg in optimizer.param_groups:
+                        pg["lr"] = rebound_lr
+                    logger.info(
+                        f"Overriding resumed curriculum phase -> Phase {current_phase}/{total_phases} "
+                        f"(streak reset to 0, LR={rebound_lr:.2e})."
+                    )
+                elif ckpt_num_phases == 6 and current_phase >= 2:
+                    old_p = current_phase
+                    current_phase = min(total_phases, current_phase + 1)
+                    mastery_streak = 0
+                    best_cer = float("inf")
+                    best_val_loss = float("inf")
+                    logger.info(
+                        f"Migrated legacy 6-phase checkpoint: shifted Phase {old_p} -> "
+                        f"Phase {current_phase}/{total_phases} (pass --start-phase 2 to drill Phase 2 directly)."
+                    )
+                elif ckpt_num_phases == 7:
+                    logger.info(
+                        f"Loaded 7-phase checkpoint at Phase {current_phase}/{total_phases} "
+                        f"(Phase {total_phases} Final Challenge appended at end)."
+                    )
             logger.info(
                 f"Resumed checkpoint '{args.checkpoint}' from epoch {start_epoch - 1} "
                 f"(phase {current_phase}/{total_phases}, streak {mastery_streak}/{args.mastery_epochs}, "
                 f"best CER: {best_cer:.2%}, best val loss: {best_val_loss:.4f}, "
                 f"audio listened: {total_audio_samples / fe_cfg.sample_rate:,.1f}s)"
             )
+        elif args.start_phase is not None and unlimited_mode:
+            current_phase = max(1, min(total_phases, int(args.start_phase)))
 
         n_params = sum(p.numel() for p in model.parameters())
         chunk_ms = model_cfg.chunk_size * 2 * fe_cfg.hop_ms
@@ -2996,10 +3204,12 @@ def run_training(
             ],
         )
 
-        total_val_regular = args.val_samples * 5
+        n_reg_chapters = len(CHAPTER_BUCKETS) - 1
+        total_val_regular = args.val_samples * n_reg_chapters
         logger.info(
-            f"Building fixed validation suite ({args.val_samples} samples/bucket × 5 chapters "
-            f"= {total_val_regular} clips + {args.val_long_samples} stream 100–500ch clips "
+            f"Building fixed validation suite ({args.val_samples} samples/bucket × {n_reg_chapters} chapters "
+            f"[{args.val_min_chars}–{args.val_max_chars}ch] = {total_val_regular} clips + "
+            f"{args.val_long_samples} stream 100–500ch clips "
             f"+ 2× 100ch clips; 10× 1000ch evals enabled in Phase {total_phases})..."
         )
         t_val_build = time.perf_counter()
@@ -3010,6 +3220,7 @@ def run_training(
             device=device,
             seed=2026,
             gen_batch_size=min(args.batch_size, 32),
+            char_len_range=(args.val_min_chars, args.val_max_chars),
         )
         long1k_val_items: Optional[List[Dict[str, Any]]] = None
         logger.info(f"Validation suite ready ({len(val_items)} clips) in {time.perf_counter() - t_val_build:.2f}s.")
@@ -3041,9 +3252,10 @@ def run_training(
         train_model = model
         if getattr(args, "compile", False) and device.type == "cuda":
             try:
-                torch._dynamo.config.cache_size_limit = max(16, torch._dynamo.config.cache_size_limit)
+                torch._dynamo.config.cache_size_limit = max(64, torch._dynamo.config.cache_size_limit)
+                torch._dynamo.config.recompile_limit = max(64, getattr(torch._dynamo.config, "recompile_limit", 16))
                 train_model = torch.compile(model, dynamic=True)
-                logger.info("torch.compile(dynamic=True) enabled for training forward/backward (CNN stem eager).")
+                logger.info("torch.compile(dynamic=True, recompile_limit=64) enabled for training forward/backward (CNN stem eager).")
             except Exception as exc:
                 logger.warning(f"torch.compile unavailable ({exc}); continuing in eager mode.")
                 train_model = model
@@ -3079,17 +3291,19 @@ def run_training(
 
             if stage.name != prev_stage_name:
                 log_banner(logger, f"CURRICULUM -> {stage.name}")
-                active_list = list(CHAPTER_BUCKETS[:phase_idx])
-                if phase_idx == total_phases:
-                    active_list.append("long1k")
+                active_list = list(ALL_VAL_BUCKETS) if phase_idx == total_phases else [CHAPTER_BUCKETS[phase_idx - 1]]
                 active_names = ", ".join(active_list)
                 text_mode_desc = (
-                    "100% Arbitrary Random (0% ham bias)"
-                    if stage.text_mode == "pure_random"
+                    "Leading 1-char + space with frequent single-char words"
+                    if stage.text_mode == "single_lead"
                     else (
-                        "Mixed Ham + Arbitrary Random across all 5 difficulty tiers"
-                        if stage.text_mode == "both"
-                        else "Mixed (random groups + callsigns + ham words)"
+                        "100% Arbitrary Random (0% ham bias)"
+                        if stage.text_mode == "pure_random"
+                        else (
+                            "Mixed Ham + Single-Lead + Arbitrary Random across all 6 difficulty tiers"
+                            if stage.text_mode == "both"
+                            else "Mixed (random groups + callsigns + ham words)"
+                        )
                     )
                 )
                 seq_len_desc = (
@@ -3276,19 +3490,26 @@ def run_training(
 
             if stopped_early:
                 total_audio_samples += int(window_audio_samples_t.item())
-                last_path = os.path.splitext(args.checkpoint)[0] + "_last.pt"
                 save_checkpoint(
-                    last_path, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
+                    args.checkpoint, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
                     model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
                     current_phase, mastery_streak, unlimited_mode, total_audio_samples,
                 )
-                logger.info(f"Training stopped early — saved checkpoint -> '{last_path}'")
+                logger.info(f"Training stopped early — saved checkpoint -> '{args.checkpoint}'")
                 break
 
             # --- End-of-epoch validation ---
+            # Chapters 1–7 evaluate ONLY the active chapter; Final Challenge (Phase 8) runs the full validation suite.
             emit({"type": "validating", "epoch": epoch})
             val_t0 = time.perf_counter()
-            eval_items = (val_items + long1k_val_items) if (phase_idx == total_phases and long1k_val_items is not None) else val_items
+            is_final_challenge = (phase_idx == total_phases)
+            if is_final_challenge:
+                active_buckets: Tuple[str, ...] = ALL_VAL_BUCKETS
+                eval_items = (val_items + long1k_val_items) if long1k_val_items is not None else val_items
+            else:
+                active_buckets = (CHAPTER_BUCKETS[phase_idx - 1],)
+                eval_items = [it for it in val_items if it["bucket"] in active_buckets]
+
             metrics = evaluate_validation(model, eval_items, device, batch_size=args.batch_size)
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -3298,13 +3519,9 @@ def run_training(
             b_cer = metrics["bucket_cer"]
             b_loss = metrics["bucket_loss"]
 
-            # Active curriculum chapters = current chapter + all chapters before it
-            active_buckets: Tuple[str, ...] = CHAPTER_BUCKETS[:phase_idx]
-            if phase_idx == total_phases:
-                active_buckets = active_buckets + ("long1k",)
             active_losses = {b: b_loss[b] for b in active_buckets}
             active_max_loss = max(active_losses.values())
-            chapter_gate_passed = all(v <= args.mastery_loss for v in active_losses.values())
+            chapter_gate_passed = all(math.isfinite(v) and v <= args.mastery_loss for v in active_losses.values())
 
             if unlimited_mode:
                 if chapter_gate_passed:
@@ -3315,23 +3532,20 @@ def run_training(
                 if plateau_sched is not None and sched_steps >= warmup_steps:
                     plateau_sched.step(active_max_loss)
 
+            val_scope_lbl = "FINAL FULL VAL" if is_final_challenge else f"Active Val [{active_buckets[0]}]"
             logger.info("─" * 80)
             logger.info(
                 f"EPOCH {epoch:03d} SUMMARY ({ep_dt:.1f}s train, {val_dt:.1f}s val) │ "
-                f"Val Loss: {metrics['loss']:.4f} │ Overall CER: {metrics['cer']:.2%}"
+                f"{val_scope_lbl} │ Val Loss: {metrics['loss']:.4f} │ CER: {metrics['cer']:.2%}"
             )
-            l1k_cer_str = f" | Long1k {b_cer['long1k']:.2%}" if math.isfinite(b_cer["long1k"]) else ""
-            l1k_loss_str = f" | Long1k {b_loss['long1k']:.4f}" if math.isfinite(b_loss["long1k"]) else ""
-            logger.info(
-                f"  CER  [Easy {b_cer['easy']:.2%} | Med {b_cer['med']:.2%} | Hard {b_cer['hard']:.2%} | "
-                f"Dead {b_cer['dead']:.2%} | Rand {b_cer['rand']:.2%} | Stream {b_cer['stream']:.2%} | "
-                f"Long100 {b_cer['long']:.2%}{l1k_cer_str}]"
-            )
-            logger.info(
-                f"  LOSS [Easy {b_loss['easy']:.4f} | Med {b_loss['med']:.4f} | Hard {b_loss['hard']:.4f} | "
-                f"Dead {b_loss['dead']:.4f} | Rand {b_loss['rand']:.4f} | Stream {b_loss['stream']:.4f} | "
-                f"Long100 {b_loss['long']:.4f}{l1k_loss_str}]"
-            )
+            display_buckets = [
+                ("easy", "Easy"), ("single", "Single"), ("med", "Med"), ("hard", "Hard"),
+                ("dead", "Dead"), ("rand", "Rand"), ("stream", "Stream"), ("long", "Long100"), ("long1k", "Long1k"),
+            ]
+            cer_parts = [f"{lbl} {b_cer[k]:.2%}" for k, lbl in display_buckets if math.isfinite(b_cer[k])]
+            loss_parts = [f"{lbl} {b_loss[k]:.4f}" for k, lbl in display_buckets if math.isfinite(b_loss[k])]
+            logger.info(f"  CER  [{' | '.join(cer_parts)}]")
+            logger.info(f"  LOSS [{' | '.join(loss_parts)}]")
 
             if unlimited_mode:
                 gate_state = "PASS ✓" if chapter_gate_passed else "WAIT"
@@ -3366,13 +3580,8 @@ def run_training(
             if improved:
                 best_cer = metrics["cer"]
                 best_val_loss = metrics["loss"]
-                save_checkpoint(
-                    args.checkpoint, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
-                    model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
-                    current_phase, mastery_streak, unlimited_mode, total_audio_samples,
-                )
                 logger.info(
-                    f"  ★ New best checkpoint saved -> '{args.checkpoint}' "
+                    f"  ★ New best validation metrics "
                     f"(CER: {best_cer:.2%}, Val Loss: {best_val_loss:.4f})"
                 )
 
@@ -3388,6 +3597,8 @@ def run_training(
                     "best_cer": best_cer,
                     "bucket_cer": b_cer,
                     "bucket_loss": b_loss,
+                    "active_buckets": active_buckets,
+                    "is_final_challenge": is_final_challenge,
                     "phase_idx": phase_idx,
                     "mastery_streak": mastery_streak,
                     "improved": improved,
@@ -3398,13 +3609,21 @@ def run_training(
             # Check curriculum advancement / final mastery completion in unlimited mode
             if unlimited_mode and mastery_streak >= args.mastery_epochs:
                 if current_phase < len(CURRICULUM_STAGES):
+                    next_phase = current_phase + 1
+                    extra_msg = (
+                        " Entering FINAL CHALLENGE (full validation across all tests)!"
+                        if next_phase == total_phases
+                        else f" Advancing to Phase {next_phase}/{total_phases}..."
+                    )
                     logger.info(
                         f"  ★★ PHASE {current_phase}/{total_phases} MASTERED "
-                        f"(all active chapters <= {args.mastery_loss:g} for {args.mastery_epochs} epochs)! "
-                        f"Advancing to Phase {current_phase + 1}/{total_phases}..."
+                        f"(active chapter <= {args.mastery_loss:g} for {args.mastery_epochs} epochs)!{extra_msg}"
                     )
-                    current_phase += 1
+                    current_phase = next_phase
                     mastery_streak = 0
+                    # Reset best-checkpoint trackers for the new phase's validation scope
+                    best_cer = float("inf")
+                    best_val_loss = float("inf")
                     # Reset plateau patience & gently rebound LR if decayed low so new phase learns fast
                     if plateau_sched is not None:
                         plateau_sched.num_bad_epochs = 0
@@ -3415,13 +3634,12 @@ def run_training(
                 else:
                     mastered_all = True
                     logger.info(
-                        f"  ★★★ ALL {total_phases} CURRICULUM PHASES MASTERED "
-                        f"(val loss <= {args.mastery_loss:g} for {args.mastery_epochs} consecutive epochs)!"
+                        f"  ★★★ FINAL CHALLENGE PASSED — ALL {total_phases} PHASES MASTERED "
+                        f"(every validation test <= {args.mastery_loss:g} for {args.mastery_epochs} consecutive epochs)!"
                     )
 
-            last_path = os.path.splitext(args.checkpoint)[0] + "_last.pt"
             save_checkpoint(
-                last_path, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
+                args.checkpoint, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
                 model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
                 current_phase, mastery_streak, unlimited_mode, total_audio_samples,
             )
@@ -3720,9 +3938,11 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument("--train", action="store_true", help="Train on GPU/CPU using batched GPU morse_gen synthesis.")
     mode.add_argument("--decode-wav", type=str, metavar="PATH", help="Decode any length WAV file via streaming inference.")
     mode.add_argument("--verify", action="store_true", help="Run offline-vs-online parity test and CPU latency check.")
-    p.add_argument("--val-samples", type=int, default=100, help="Fixed validation samples PER short difficulty chapter (5 chapters × N; default: 100).")
+    p.add_argument("--val-samples", type=int, default=100, help="Fixed validation samples PER difficulty chapter (5 chapters × N; default: 100).")
+    p.add_argument("--val-min-chars", type=int, default=50, help="Minimum characters per validation clip for Easy/Med/Hard/Dead/Rand buckets (default: 50).")
+    p.add_argument("--val-max-chars", type=int, default=100, help="Maximum characters per validation clip for Easy/Med/Hard/Dead/Rand buckets (default: 100).")
     p.add_argument("--val-long-samples", type=int, default=25, help="Fixed 100–500 char validation samples for Chapter 6 'stream' bucket (default: 25).")
-    p.add_argument("--phase6-batch-size", type=int, default=4, help="Max batch size during Phase 6 (100–500 char clips; default: 4).")
+    p.add_argument("--phase6-batch-size", type=int, default=4, help="Max batch size during final streaming phase / Phase 7 (100–500 char clips; default: 4).")
 
     p.add_argument(
         "--gui",
@@ -3748,8 +3968,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=32, help="Batch size.")
     p.add_argument("--lr", type=float, default=2e-3, help="Peak learning rate.")
     p.add_argument("--num-workers", type=int, default=0, help="Unused (synthesis runs directly on GPU); kept for CLI compatibility.")
-    p.add_argument("--no-curriculum", dest="curriculum", action="store_false", help="Disable 6-phase curriculum (start on Phase 6).")
+    p.add_argument("--no-curriculum", dest="curriculum", action="store_false", help="Disable 8-phase curriculum (start directly on Phase 8 Final Challenge).")
     p.set_defaults(curriculum=True)
+    p.add_argument("--start-phase", type=int, default=None, help="Override starting/resumed curriculum phase (1–8; 8 = Final Challenge with full validation).")
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
 
     # Architecture options
