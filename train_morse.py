@@ -46,6 +46,7 @@ def _sdpa_cudnn_context(is_cuda: bool):
     return contextlib.nullcontext()
 
 from morse_gen import MORSE_CODE, generate_morse_batch
+from live_dsp import MAX_CHANNELS, PEAK_SPACING_HZ, Carrier, KeyingTracker, find_carriers
 
 
 # ===========================================================================
@@ -3870,7 +3871,439 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
 
 
 # ===========================================================================
-# 11. Equivalence Verification & CPU Latency Self-Test
+# 11. Live multichannel decoder
+# ===========================================================================
+@dataclass
+class LiveSettings:
+    # Updated by Tk on the main thread. The audio thread reads this value
+    # once per receiver block without calling into Tk.
+    squelch_db: float = 9.0
+
+
+@dataclass
+class LiveChannel:
+    carrier: Carrier
+    tracker: KeyingTracker
+    state: StreamingState
+    decoder: StreamingCTCDecoder
+    pending: np.ndarray
+    idle: float = 0.0
+    drift_hz: float = 2.5
+    observations: int = 0
+    confirmed: bool = False
+
+    def matches(self, carrier, carriers):
+        # A stable station suddenly changing pitch or level is more likely
+        # to be a different sender taking a turn on a nearby frequency.
+        jump = abs(self.carrier.contrast_db - carrier.contrast_db) > 10
+        tolerance = 9 if jump else min(22, max(9, 8 + 5 * self.drift_hz))
+        # Don't merge a pair resolved within the usual drift tolerance.
+        spacing = min((abs(c.hz - carrier.hz) for c in carriers if c is not carrier),
+                      default=math.inf)
+        return abs(self.carrier.hz - carrier.hz) <= min(spacing / 2, tolerance)
+
+    def retune(self, carrier):
+        self.drift_hz = max(self.drift_hz * 0.65, abs(self.carrier.hz - carrier.hz))
+        self.carrier = carrier
+        self.idle = 0
+
+    def confirm(self):
+        # A single weak burst appears twice in overlapping windows. Keep
+        # its initial audio but wait for a third sighting and a Morse clock
+        # before creating a visible row. Strong stations open immediately.
+        self.observations += 1
+        self.confirmed = self.carrier.contrast_db >= 14 or (
+            self.observations >= 3 and self.tracker.wpm is not None
+        )
+
+
+@dataclass
+class LiveTranscript:
+    hz: int
+    wpm: Optional[int]
+    contrast_db: int
+    text: str
+
+
+class LiveDecoder:
+    """Share model weights, but keep timing, audio, attention and CTC state per station."""
+
+    def __init__(self, checkpoint, device, settings=None):
+        self.settings = settings or LiveSettings()
+        ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        self.cfg = FrontendConfig(**ckpt["frontend_cfg"])
+        model_cfg = ModelConfig(**ckpt["model_cfg"])
+        self.model = StreamingMorseTransformer(**asdict(model_cfg))
+        self.model.load_state_dict(ckpt["model_state"])
+        self.model.to(device).eval()
+        self.device = device
+        self.frontend = CausalSpectrogramFrontend(self.cfg).to(device)
+        self.vocabulary = dict(enumerate(ckpt.get("vocab", VOCAB)))
+        self.stride = 2 * model_cfg.chunk_size * self.cfg.hop_length
+        self.window = self.stride + self.cfg.n_fft - self.cfg.hop_length
+
+    def transcribe(self, audio: np.ndarray) -> List[LiveTranscript]:
+        """Replay mono audio at the receiver sample rate and summarize each station."""
+        def blocks(rate):
+            size = rate // 10
+            for i in range(0, len(audio), size):
+                yield audio[i:i + size]
+
+        events = queue.SimpleQueue()
+        self.decode(blocks, events)
+        frequencies, speeds, contrasts, transcripts = {}, {}, {}, {}
+        while not events.empty():
+            kind, value = events.get()
+            if kind == "frequency":
+                key, hz = value
+                frequencies.setdefault(key, []).append(hz)
+            elif kind == "signal":
+                key, wpm, db = value
+                contrasts.setdefault(key, []).append(db)
+                if wpm:
+                    speeds.setdefault(key, []).append(wpm)
+            elif kind == "text":
+                key, delta = value
+                transcripts.setdefault(key, []).append(delta)
+        results = []
+        for key, parts in transcripts.items():
+            text = "".join(parts).strip()
+            if text:
+                results.append(LiveTranscript(
+                    round(np.median(frequencies[key])),
+                    round(np.median(speeds[key])) if key in speeds else None,
+                    round(np.median(contrasts[key])), text,
+                ))
+        return results
+
+    def _infer(self, channel, audio, flush=False):
+        channel.pending = np.concatenate((channel.pending, audio))
+        if flush:
+            # Give CTC time to finish the last character, including a slow dash.
+            channel.pending = np.pad(channel.pending, (0, self.window + self.stride))
+        text = []
+        while len(channel.pending) >= self.window:
+            chunk = torch.from_numpy(channel.pending[:self.window]).to(self.device)
+            spec = self.frontend(chunk).unsqueeze(0)
+            logits, channel.state = self.model.forward_chunk(spec, channel.state)
+            text.append(channel.decoder.decode_chunk(logits.cpu()))
+            channel.decoder.emitted.clear()
+            channel.pending = channel.pending[self.stride:]
+        return "".join(text)
+
+    @torch.inference_mode()
+    def decode(self, blocks, events):
+        """Read arbitrary-sized audio blocks and emit live updates keyed by station ID."""
+        rate = self.cfg.sample_rate
+        pitch = round((self.cfg.bin_low + self.cfg.bin_high - 1) * rate / (2 * self.cfg.n_fft))
+        # One block of lookahead to estimate speed before emitting the first
+        # character. Model chunks are independent of these receiver blocks.
+        tick = round(rate * 0.002)
+        count = 192 * tick
+        margin = 32 * tick
+        channels = {}
+        next_id = 0
+
+        def process(samples, allow_new=True):
+            nonlocal next_id
+            carriers = find_carriers(samples, rate)
+            squelch = self.settings.squelch_db
+            seen = set()
+            arrivals = []
+            for carrier in carriers:
+                # Leave a little hysteresis once a channel is established.
+                if carrier.contrast_db < squelch - 2:
+                    continue
+                key = min(channels, key=lambda k: abs(channels[k].carrier.hz - carrier.hz), default=None)
+                if key is not None and channels[key].matches(carrier, carriers):
+                    if key in seen:
+                        continue
+                    channels[key].retune(carrier)
+                    seen.add(key)
+                elif allow_new and carrier.can_open(carriers, squelch):
+                    arrivals.append(carrier)
+
+            # Keep active channels. When all slots are occupied, finish the
+            # oldest silent channels early so a new caller doesn't lose its start.
+            arrivals = arrivals[:MAX_CHANNELS - len(seen)]
+            idle = sorted((k for k in channels if k not in seen), key=lambda k: -channels[k].idle)
+            retire = idle[:max(0, len(channels) + len(arrivals) - MAX_CHANNELS)]
+            for carrier in arrivals:
+                next_id += 1
+                key = next_id
+                channels[key] = LiveChannel(
+                    carrier, KeyingTracker(rate, pitch), self.model.init_state(),
+                    StreamingCTCDecoder(self.vocabulary), np.zeros(rate // 6, dtype=np.float32),
+                )
+                seen.add(key)
+
+            pair_masks = {}
+            for key, channel in list(channels.items()):
+                if key not in seen:
+                    channel.idle += count / rate
+                expired = channel.idle >= 3 or key in retire
+                neighbors = [other.carrier for k, other in channels.items() if k != key and k in seen]
+                if channel.idle > 0.5 or (key not in seen and not channel.tracker.paired and any(
+                        abs(c.hz - channel.carrier.hz) < PEAK_SPACING_HZ for c in neighbors)):
+                    audio = np.zeros(count, dtype=np.float32)
+                else:
+                    audio = channel.tracker.process(samples, margin, count, channel.carrier,
+                                                    neighbors, key in seen, pair_masks)
+                if not channel.confirmed:
+                    if key in seen:
+                        channel.confirm()
+                    if not channel.confirmed:
+                        # Bound the pre-roll even for persistent weak tones.
+                        if expired or channel.idle > 0.5 or channel.observations >= 6:
+                            del channels[key]
+                        else:
+                            channel.pending = np.concatenate((channel.pending, audio))
+                        continue
+                if key in seen:
+                    events.put(("frequency", (key, round(channel.carrier.hz))))
+                    events.put(("signal", (key, channel.tracker.wpm, channel.carrier.contrast_db)))
+                delta = self._infer(channel, audio, flush=expired)
+                if delta:
+                    events.put(("text", (key, delta)))
+                if expired:
+                    del channels[key]
+                    events.put(("inactive", key))
+
+        pending = np.zeros(margin, dtype=np.float32)
+        processed = False
+        for block in blocks(rate):
+            if not len(block):
+                continue
+            events.put(("level", float(np.max(np.abs(block)))))
+            pending = np.concatenate((pending, block))
+            while len(pending) >= margin + 2 * count:
+                process(pending[:margin + 2 * count])
+                processed = True
+                pending = pending[count:]
+        while len(pending) > margin:
+            # A final partial block was already analyzed as lookahead.
+            # Zero padding it again can create spurious peaks in short noise bursts.
+            allow_new = len(pending) > margin + count or not processed
+            process(np.pad(pending, (0, margin + 2 * count - len(pending))), allow_new)
+            processed = True
+            pending = pending[count:]
+        for key, channel in channels.items():
+            if not channel.confirmed:
+                continue
+            delta = self._infer(channel, np.empty(0, dtype=np.float32), flush=True)
+            if delta:
+                events.put(("text", (key, delta)))
+
+
+def decode_live_blocks(blocks, checkpoint, device, events, settings=None):
+    LiveDecoder(checkpoint, device, settings).decode(blocks, events)
+
+
+def decode_multichannel_wav(args, logger):
+    """Replay a receiver recording through precisely the microphone decoder."""
+    device = resolve_device(args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+    decoder = LiveDecoder(args.checkpoint, device, LiveSettings(args.squelch_db))
+    audio, info = load_wav_mono_float32(args.decode_wav)
+    audio = resample_audio_fft(audio, info["orig_sr"], decoder.cfg.sample_rate)
+
+    results = decoder.transcribe(audio)
+    if not results:
+        logger.info("No Morse text decoded.")
+    for row in results:
+        logger.info("%4d Hz  %3s WPM  %2d dB   %s", row.hz, row.wpm or "–", row.contrast_db, row.text)
+
+
+def microphone_blocks(rate, stop):
+    import select
+    import shutil
+    import subprocess
+
+    if shutil.which("parec"):
+        command = ["parec", "--raw", "--format=s16le", "--channels=1",
+                   f"--rate={rate}", "--latency-msec=50"]
+    elif shutil.which("arecord"):
+        command = ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", str(rate)]
+    else:
+        raise RuntimeError("Install pulseaudio-utils or alsa-utils for microphone capture.")
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            carry = b""
+            while not stop.is_set():
+                if not select.select([proc.stdout], [], [], 0.1)[0]:
+                    continue
+                data = os.read(proc.stdout.fileno(), rate // 5)
+                if not data:
+                    raise RuntimeError(proc.stderr.read().decode(errors="replace").strip()
+                                       or "Audio capture ended unexpectedly.")
+                data = carry + data
+                size = len(data) // 2 * 2
+                carry = data[size:]
+                if size:
+                    yield np.frombuffer(data[:size], dtype="<i2").astype(np.float32) / 32768
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
+def run_live_gui(args):
+    import tkinter as tk
+    from tkinter import ttk
+    from tkinter.scrolledtext import ScrolledText
+
+    root = tk.Tk()
+    root.title("Live Morse decoder")
+    root.geometry("920x480")
+    panel = ttk.Frame(root, padding=16)
+    panel.pack(fill="both", expand=True)
+    controls = ttk.Frame(panel)
+    controls.pack(fill="x")
+    status = tk.StringVar(value="Ready · Default audio input")
+    ttk.Label(panel, textvariable=status, wraplength=820).pack(anchor="w", pady=10)
+    output = ScrolledText(panel, wrap="word", font=("Monospace", 16), padx=14, pady=14,
+                          bg="#101827", fg="#89f5c2", state="disabled", width=1, height=1)
+    output.pack(fill="both", expand=True)
+    events = queue.Queue()
+    stop = threading.Event()
+    closing = False
+    settings = LiveSettings(args.squelch_db)
+
+    def worker():
+        try:
+            device = resolve_device(args.device)
+            if device.type == "cpu":
+                torch.set_num_threads(min(4, torch.get_num_threads()))
+            decode_live_blocks(lambda rate: microphone_blocks(rate, stop),
+                               args.checkpoint, device, events, settings)
+        except Exception as exc:
+            events.put(("done", f"Error · {exc}"))
+        else:
+            events.put(("done", "Stopped"))
+
+    frequencies = {}
+    rows = {}
+    output.tag_configure("active", foreground="#75caff")
+    output.tag_configure("inactive", foreground="#9aa9be")
+
+    def release_row(key):
+        output.mark_unset(f"label{key}", f"tail{key}")
+
+    def clear_output():
+        for key in rows:
+            release_row(key)
+        output.configure(state="normal")
+        output.delete("1.0", "end")
+        output.configure(state="disabled")
+        rows.clear()
+
+    def update_row(key, text="", active=True, header=None):
+        label, tail = f"label{key}", f"tail{key}"
+        output.configure(state="normal")
+        if key not in rows:
+            output.insert("end", "\n")
+            output.mark_set(label, "end-2c")
+            output.mark_gravity(label, "left")
+            output.mark_set(tail, "end-2c")
+            rows[key] = ""
+            if header is None:
+                header = f"{frequencies[key]:4d} Hz   "
+        if header is not None or not active:
+            output.delete(label, f"{label}+{len(rows[key])}c")
+            rows[key] = header or rows[key]
+            output.insert(label, rows[key], "active" if active else "inactive")
+        if text:
+            output.insert(tail, text, ())
+            output.see(tail)
+        output.configure(state="disabled")
+
+    def start():
+        stop.clear()
+        start_button.configure(state="disabled")
+        stop_button.configure(state="normal")
+        status.set("Loading decoder…")
+        frequencies.clear()
+        rows.clear()
+        threading.Thread(target=worker, daemon=True).start()
+
+    def halt():
+        stop.set()
+        stop_button.configure(state="disabled")
+        status.set("Stopping…")
+
+    def close():
+        nonlocal closing
+        if start_button.instate(["disabled"]):
+            closing = True
+            halt()
+        else:
+            root.destroy()
+
+    def poll():
+        while not events.empty():
+            kind, value = events.get_nowait()
+            if kind == "frequency":
+                key, hz = value
+                frequencies[key] = hz
+            elif kind == "signal":
+                key, wpm, contrast = value
+                speed = str(round(wpm)) if wpm else "–"
+                header = f"{frequencies[key]:4d} Hz  {speed:>3} WPM  {contrast:2.0f} dB   "
+                if rows.get(key) != header:
+                    update_row(key, header=header)
+            elif kind == "text":
+                update_row(*value)
+            elif kind == "inactive":
+                if value in rows:
+                    update_row(value, active=False)
+                    release_row(value)
+                    del rows[value]
+                frequencies.pop(value, None)
+            elif kind == "level" and not stop.is_set():
+                meter["value"] = max(0, 60 + 20 * math.log10(max(value, 1e-6)))
+                status.set(f"Listening · {len(frequencies)} channels · Estimated speed · dB above local noise floor")
+            elif kind == "done":
+                if closing:
+                    root.destroy()
+                    return
+                for key in rows:
+                    update_row(key, active=False)
+                    release_row(key)
+                rows.clear()
+                meter["value"] = 0
+                status.set(value)
+                start_button.configure(state="normal")
+                stop_button.configure(state="disabled")
+        root.after(50, poll)
+
+    start_button = ttk.Button(controls, text="Start", command=start)
+    stop_button = ttk.Button(controls, text="Stop", command=halt, state="disabled")
+    for button in (start_button, stop_button, ttk.Button(controls, text="Clear", command=clear_output)):
+        button.pack(side="left", padx=(0, 8))
+    ttk.Label(controls, text="Input").pack(side="left", padx=8)
+    meter = ttk.Progressbar(controls, maximum=60)
+    meter.pack(side="left", expand=True, fill="x")
+    squelch = tk.StringVar()
+
+    def set_squelch(value):
+        settings.squelch_db = round(float(value))
+        squelch.set(f"Squelch {settings.squelch_db} dB")
+
+    ttk.Label(controls, textvariable=squelch, width=15).pack(side="left", padx=8)
+    scale = ttk.Scale(controls, from_=8, to=40, length=140, command=set_squelch)
+    scale.set(settings.squelch_db)
+    scale.pack(side="left")
+    root.protocol("WM_DELETE_WINDOW", close)
+    poll()
+    root.mainloop()
+
+
+# ===========================================================================
+# 12. Equivalence Verification & CPU Latency Self-Test
 # ===========================================================================
 def run_verify(args: argparse.Namespace, logger: logging.Logger) -> None:
     torch.manual_seed(0)
@@ -3922,7 +4355,7 @@ def run_verify(args: argparse.Namespace, logger: logging.Logger) -> None:
 
 
 # ===========================================================================
-# 12. CLI Entrypoint
+# 13. CLI Entrypoint
 # ===========================================================================
 def resolve_device(choice: str) -> torch.device:
     if choice == "auto":
@@ -3937,6 +4370,11 @@ def parse_args() -> argparse.Namespace:
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--train", action="store_true", help="Train on GPU/CPU using batched GPU morse_gen synthesis.")
     mode.add_argument("--decode-wav", type=str, metavar="PATH", help="Decode any length WAV file via streaming inference.")
+    mode.add_argument("--live", action="store_true", help="Open the live microphone decoder GUI.")
+    p.add_argument("--multichannel", action="store_true",
+                   help="Use the live frequency and speed tracker with --decode-wav.")
+    p.add_argument("--squelch-db", type=int, default=9, metavar="DB",
+                   help="Minimum spectral contrast to open a live or multichannel row (8–40 dB, default 9).")
     mode.add_argument("--verify", action="store_true", help="Run offline-vs-online parity test and CPU latency check.")
     p.add_argument("--val-samples", type=int, default=100, help="Fixed validation samples PER difficulty chapter (5 chapters × N; default: 100).")
     p.add_argument("--val-min-chars", type=int, default=50, help="Minimum characters per validation clip for Easy/Med/Hard/Dead/Rand buckets (default: 50).")
@@ -3951,7 +4389,7 @@ def parse_args() -> argparse.Namespace:
     )
 
     # Checkpoint & device
-    p.add_argument("--checkpoint", type=str, default="morse_transformer_best.pt", help="Checkpoint file path.")
+    p.add_argument("--checkpoint", type=str, default=None, help="Checkpoint file path.")
     p.add_argument("--resume", action="store_true", help="Resume training from --checkpoint if it exists.")
     p.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto", help="Execution device.")
 
@@ -3987,19 +4425,31 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stream-log-every", type=int, default=10, help="Log silent WAV chunks every N chunks.")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     p.add_argument("--no-color", action="store_true", help="Disable ANSI color codes in logs.")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.multichannel and not args.decode_wav:
+        p.error("--multichannel requires --decode-wav (the microphone already tracks multiple channels)")
+    if not 8 <= args.squelch_db <= 40:
+        p.error("--squelch-db must be between 8 and 40")
+    if args.checkpoint is None:
+        args.checkpoint = (os.path.join(os.path.dirname(__file__), "morse_128x16V2.pt")
+                           if args.live or args.multichannel else "morse_transformer_best.pt")
+    return args
 
 
 if __name__ == "__main__":
     args = parse_args()
     logger = setup_logger(level=args.log_level, use_color=not args.no_color)
 
-    if args.verify:
+    if args.live:
+        run_live_gui(args)
+    elif args.verify:
         run_verify(args, logger)
     elif args.train:
         if args.gui:
             run_training_with_gui(args, logger)
         else:
             run_training(args, logger)
+    elif args.multichannel:
+        decode_multichannel_wav(args, logger)
     elif args.decode_wav:
         decode_wav_file(args, logger)
