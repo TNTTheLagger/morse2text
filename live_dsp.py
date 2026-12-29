@@ -12,6 +12,13 @@ MAX_CHANNELS = 6
 
 
 @dataclass
+class LiveSettings:
+    # The GUI updates this from its own thread. The decoder reads it once
+    # per receiver block.
+    squelch_db: float = 9.0
+
+
+@dataclass
 class Carrier:
     hz: float
     level: float

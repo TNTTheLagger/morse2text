@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and "--live" in sys.argv[1:]:
+    # Open the window before importing PyTorch, which takes over a second.
+    from live_gui import main
+
+    sys.exit(main())
+
 import argparse
 import logging
 import math
 import os
 import queue
-import sys
 import threading
 import time
 import wave
@@ -46,7 +53,8 @@ def _sdpa_cudnn_context(is_cuda: bool):
     return contextlib.nullcontext()
 
 from morse_gen import MORSE_CODE, generate_morse_batch
-from live_dsp import MAX_CHANNELS, PEAK_SPACING_HZ, Carrier, KeyingTracker, find_carriers
+from live_dsp import (MAX_CHANNELS, PEAK_SPACING_HZ, Carrier, KeyingTracker, LiveSettings,
+                      find_carriers)
 
 
 # ===========================================================================
@@ -601,7 +609,6 @@ class CausalCNNStem(nn.Module):
         f2 = (f1 + 2 - 3) // 2 + 1
         self.proj = nn.Linear(channels * f2, d_model)
 
-    @torch.compiler.disable
     def forward(
         self,
         x: torch.Tensor,
@@ -3255,6 +3262,9 @@ def run_training(
             try:
                 torch._dynamo.config.cache_size_limit = max(64, torch._dynamo.config.cache_size_limit)
                 torch._dynamo.config.recompile_limit = max(64, getattr(torch._dynamo.config, "recompile_limit", 16))
+                # Keep the CNN stem eager. Applying this here instead of as a decorator
+                # avoids importing torch._dynamo (~0.9 s) just to decode.
+                CausalCNNStem.forward = torch.compiler.disable(CausalCNNStem.forward)
                 train_model = torch.compile(model, dynamic=True)
                 logger.info("torch.compile(dynamic=True, recompile_limit=64) enabled for training forward/backward (CNN stem eager).")
             except Exception as exc:
@@ -3874,13 +3884,6 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
 # 11. Live multichannel decoder
 # ===========================================================================
 @dataclass
-class LiveSettings:
-    # Updated by Tk on the main thread. The audio thread reads this value
-    # once per receiver block without calling into Tk.
-    squelch_db: float = 9.0
-
-
-@dataclass
 class LiveChannel:
     carrier: Carrier
     tracker: KeyingTracker
@@ -4095,10 +4098,6 @@ class LiveDecoder:
                 events.put(("text", (key, delta)))
 
 
-def decode_live_blocks(blocks, checkpoint, device, events, settings=None):
-    LiveDecoder(checkpoint, device, settings).decode(blocks, events)
-
-
 def decode_multichannel_wav(args, logger):
     """Replay a receiver recording through precisely the microphone decoder."""
     device = resolve_device(args.device)
@@ -4113,193 +4112,6 @@ def decode_multichannel_wav(args, logger):
         logger.info("No Morse text decoded.")
     for row in results:
         logger.info("%4d Hz  %3s WPM  %2d dB   %s", row.hz, row.wpm or "–", row.contrast_db, row.text)
-
-
-def microphone_blocks(rate, stop):
-    import select
-    import shutil
-    import subprocess
-
-    if shutil.which("parec"):
-        command = ["parec", "--raw", "--format=s16le", "--channels=1",
-                   f"--rate={rate}", "--latency-msec=50"]
-    elif shutil.which("arecord"):
-        command = ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", str(rate)]
-    else:
-        raise RuntimeError("Install pulseaudio-utils or alsa-utils for microphone capture.")
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        try:
-            carry = b""
-            while not stop.is_set():
-                if not select.select([proc.stdout], [], [], 0.1)[0]:
-                    continue
-                data = os.read(proc.stdout.fileno(), rate // 5)
-                if not data:
-                    raise RuntimeError(proc.stderr.read().decode(errors="replace").strip()
-                                       or "Audio capture ended unexpectedly.")
-                data = carry + data
-                size = len(data) // 2 * 2
-                carry = data[size:]
-                if size:
-                    yield np.frombuffer(data[:size], dtype="<i2").astype(np.float32) / 32768
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-
-
-def run_live_gui(args):
-    import tkinter as tk
-    from tkinter import ttk
-    from tkinter.scrolledtext import ScrolledText
-
-    root = tk.Tk()
-    root.title("Live Morse decoder")
-    root.geometry("920x480")
-    panel = ttk.Frame(root, padding=16)
-    panel.pack(fill="both", expand=True)
-    controls = ttk.Frame(panel)
-    controls.pack(fill="x")
-    status = tk.StringVar(value="Ready · Default audio input")
-    ttk.Label(panel, textvariable=status, wraplength=820).pack(anchor="w", pady=10)
-    output = ScrolledText(panel, wrap="word", font=("Monospace", 16), padx=14, pady=14,
-                          bg="#101827", fg="#89f5c2", state="disabled", width=1, height=1)
-    output.pack(fill="both", expand=True)
-    events = queue.Queue()
-    stop = threading.Event()
-    closing = False
-    settings = LiveSettings(args.squelch_db)
-
-    def worker():
-        try:
-            device = resolve_device(args.device)
-            if device.type == "cpu":
-                torch.set_num_threads(min(4, torch.get_num_threads()))
-            decode_live_blocks(lambda rate: microphone_blocks(rate, stop),
-                               args.checkpoint, device, events, settings)
-        except Exception as exc:
-            events.put(("done", f"Error · {exc}"))
-        else:
-            events.put(("done", "Stopped"))
-
-    frequencies = {}
-    rows = {}
-    output.tag_configure("active", foreground="#75caff")
-    output.tag_configure("inactive", foreground="#9aa9be")
-
-    def release_row(key):
-        output.mark_unset(f"label{key}", f"tail{key}")
-
-    def clear_output():
-        for key in rows:
-            release_row(key)
-        output.configure(state="normal")
-        output.delete("1.0", "end")
-        output.configure(state="disabled")
-        rows.clear()
-
-    def update_row(key, text="", active=True, header=None):
-        label, tail = f"label{key}", f"tail{key}"
-        output.configure(state="normal")
-        if key not in rows:
-            output.insert("end", "\n")
-            output.mark_set(label, "end-2c")
-            output.mark_gravity(label, "left")
-            output.mark_set(tail, "end-2c")
-            rows[key] = ""
-            if header is None:
-                header = f"{frequencies[key]:4d} Hz   "
-        if header is not None or not active:
-            output.delete(label, f"{label}+{len(rows[key])}c")
-            rows[key] = header or rows[key]
-            output.insert(label, rows[key], "active" if active else "inactive")
-        if text:
-            output.insert(tail, text, ())
-            output.see(tail)
-        output.configure(state="disabled")
-
-    def start():
-        stop.clear()
-        start_button.configure(state="disabled")
-        stop_button.configure(state="normal")
-        status.set("Loading decoder…")
-        frequencies.clear()
-        rows.clear()
-        threading.Thread(target=worker, daemon=True).start()
-
-    def halt():
-        stop.set()
-        stop_button.configure(state="disabled")
-        status.set("Stopping…")
-
-    def close():
-        nonlocal closing
-        if start_button.instate(["disabled"]):
-            closing = True
-            halt()
-        else:
-            root.destroy()
-
-    def poll():
-        while not events.empty():
-            kind, value = events.get_nowait()
-            if kind == "frequency":
-                key, hz = value
-                frequencies[key] = hz
-            elif kind == "signal":
-                key, wpm, contrast = value
-                speed = str(round(wpm)) if wpm else "–"
-                header = f"{frequencies[key]:4d} Hz  {speed:>3} WPM  {contrast:2.0f} dB   "
-                if rows.get(key) != header:
-                    update_row(key, header=header)
-            elif kind == "text":
-                update_row(*value)
-            elif kind == "inactive":
-                if value in rows:
-                    update_row(value, active=False)
-                    release_row(value)
-                    del rows[value]
-                frequencies.pop(value, None)
-            elif kind == "level" and not stop.is_set():
-                meter["value"] = max(0, 60 + 20 * math.log10(max(value, 1e-6)))
-                status.set(f"Listening · {len(frequencies)} channels · Estimated speed · dB above local noise floor")
-            elif kind == "done":
-                if closing:
-                    root.destroy()
-                    return
-                for key in rows:
-                    update_row(key, active=False)
-                    release_row(key)
-                rows.clear()
-                meter["value"] = 0
-                status.set(value)
-                start_button.configure(state="normal")
-                stop_button.configure(state="disabled")
-        root.after(50, poll)
-
-    start_button = ttk.Button(controls, text="Start", command=start)
-    stop_button = ttk.Button(controls, text="Stop", command=halt, state="disabled")
-    for button in (start_button, stop_button, ttk.Button(controls, text="Clear", command=clear_output)):
-        button.pack(side="left", padx=(0, 8))
-    ttk.Label(controls, text="Input").pack(side="left", padx=8)
-    meter = ttk.Progressbar(controls, maximum=60)
-    meter.pack(side="left", expand=True, fill="x")
-    squelch = tk.StringVar()
-
-    def set_squelch(value):
-        settings.squelch_db = round(float(value))
-        squelch.set(f"Squelch {settings.squelch_db} dB")
-
-    ttk.Label(controls, textvariable=squelch, width=15).pack(side="left", padx=8)
-    scale = ttk.Scale(controls, from_=8, to=40, length=140, command=set_squelch)
-    scale.set(settings.squelch_db)
-    scale.pack(side="left")
-    root.protocol("WM_DELETE_WINDOW", close)
-    poll()
-    root.mainloop()
 
 
 # ===========================================================================
@@ -4432,7 +4244,7 @@ def parse_args() -> argparse.Namespace:
         p.error("--squelch-db must be between 8 and 40")
     if args.checkpoint is None:
         args.checkpoint = (os.path.join(os.path.dirname(__file__), "morse_128x16V2.pt")
-                           if args.live or args.multichannel else "morse_transformer_best.pt")
+                           if args.multichannel else "morse_transformer_best.pt")
     return args
 
 
@@ -4440,9 +4252,7 @@ if __name__ == "__main__":
     args = parse_args()
     logger = setup_logger(level=args.log_level, use_color=not args.no_color)
 
-    if args.live:
-        run_live_gui(args)
-    elif args.verify:
+    if args.verify:
         run_verify(args, logger)
     elif args.train:
         if args.gui:

@@ -10,12 +10,24 @@ the bundled `morse_128x16V2.pt` checkpoint unless you pass `--checkpoint`.
 python train_morse.py --live
 ```
 
-Press **Start** to listen. Each station gets its own row showing audio pitch,
-estimated words per minute (WPM), signal level above the local spectral noise
-floor, and decoded text. A dash in the WPM column means the decoder is still
-estimating the timing. A row turns gray after about three seconds of inactivity.
-**Clear** clears the display while reception continues. **Stop** finishes
-pending characters.
+The window opens immediately and shows each loading step while the decoder starts
+in the background, usually in about two seconds. You can press **Listen** before
+it finishes; reception then starts as soon as the decoder is ready.
+
+Choose where the sound comes from in the list beside **Listen**. To decode a web
+receiver playing in your browser, pick the **Computer audio** entry for your
+speakers. The list needs `pactl` and `parec`; without them the default input is
+used.
+
+The waterfall shows the last 17 seconds, with pitch on the vertical axis. A line
+joins each active signal to its row, which shows audio pitch, estimated words
+per minute (WPM), signal level above the local spectral noise floor, and decoded
+text. "Timing…" means the decoder is still estimating the speed. After about
+three seconds of silence the full text moves to **Finished transmissions**,
+which you can select, save or clear while reception continues.
+
+**Open recording…** plays a WAV file through the same decoder as fast as the
+computer allows. Times in the list then count from the start of the file.
 
 The **Squelch** slider sets the minimum contrast to open a row. Start at the
 default 9 dB. If weak or intermittent tones produce garbled text, raise it
