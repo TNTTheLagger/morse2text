@@ -19,7 +19,9 @@ receiver playing in your browser, pick the **Computer audio** entry for your
 speakers. The list needs `pactl` and `parec`; without them the default input is
 used.
 
-The waterfall shows the last 17 seconds, with pitch on the vertical axis. A line
+The waterfall shows the last six seconds, with pitch on the vertical axis. Dots
+and dashes appear as short and long bars. Each signal is scaled to its own recent
+peak, so weak and strong senders are both readable. A line
 joins each active signal to its row, which shows audio pitch, estimated words
 per minute (WPM), signal level above the local spectral noise floor, and decoded
 text. "Timing…" means the decoder is still estimating the speed. After about

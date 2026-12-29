@@ -22,6 +22,35 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
 
 
+class SpectrumTests(unittest.TestCase):
+    def test_symbols_are_distinct_for_weak_and_strong_senders(self):
+        rate, height = 8000, 402
+        rng = np.random.default_rng(1)
+        for wpm in (20, 30, 40):
+            dot = 1.2 / wpm
+            keying = np.zeros(rate * 3)
+            marks, start = [], 0.5
+            for units in (1, 3, 1, 1, 3, 3):  # Alternate marks with one-dot gaps.
+                keying[int(start * rate):int((start + units * dot) * rate)] = 1
+                marks.append((start, units * dot))
+                start += (units + 1) * dot
+            t = np.arange(len(keying)) / rate
+            audio = keying * (0.4 * np.sin(2 * np.pi * 1200 * t) + 0.02 * np.sin(2 * np.pi * 2600 * t))
+            audio += rng.normal(0, 0.005, len(t))
+            spectrum = live_gui.Spectrum(rate, height)
+            image = np.concatenate([spectrum.feed(audio[i:i + 733].astype(np.float32))
+                                    for i in range(0, len(audio), 733)], axis=1)
+            for hz in (1200, 2600):
+                with self.subTest(wpm=wpm, hz=hz):
+                    row = round((live_gui.HIGH_HZ - hz) / (live_gui.HIGH_HZ - live_gui.LOW_HZ) * (height - 1))
+                    lit = np.r_[False, image[row] > 90, False]
+                    edges = np.flatnonzero(np.diff(lit.astype(int))).reshape(-1, 2)
+                    self.assertEqual(len(edges), len(marks))
+                    lengths = np.diff(edges)[:, 0] * spectrum.COLUMN_SEC
+                    for length, (_, expected) in zip(lengths, marks):
+                        self.assertAlmostEqual(length, expected, delta=0.025)
+
+
 class ReceiverTests(unittest.TestCase):
     def setUp(self):
         try:

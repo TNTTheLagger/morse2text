@@ -106,24 +106,69 @@ def recording_blocks(path, rate, stop):
         yield audio[i:i + size]
 
 
+def _spread(rows, radius):
+    """Largest value within a few rows, along the last axis."""
+    padded = np.pad(rows, [(0, 0)] * (rows.ndim - 1) + [(radius, radius)], mode="edge")
+    return np.lib.stride_tricks.sliding_window_view(padded, 2 * radius + 1, axis=-1).max(axis=-1)
+
+
 class Spectrum:
-    """Turn audio blocks into waterfall columns, one every 40 ms."""
+    """Turn audio blocks into waterfall columns that keep dots and dashes apart."""
+
+    COLUMN_SEC = 0.012  # A dot at 20 WPM is five columns wide, at 50 WPM two.
 
     def __init__(self, rate, height):
-        self.hop = rate // 25
-        self.window = np.hanning(round(rate * 0.128))
-        self.size = 2 * len(self.window)
-        self.pending = np.zeros(len(self.window), dtype=np.float32)
+        self.rate = rate
+        self.hop = round(rate * self.COLUMN_SEC)
+        self.long = round(rate * 0.064)
+        self.short = round(rate * 0.020)
+        self.size = 4 * self.long
+        self.pending = np.zeros(0, dtype=np.float32)
         self.grid = np.linspace(HIGH_HZ, LOW_HZ, height) * self.size / rate
+        self.rows_per_hz = height / (HIGH_HZ - LOW_HZ)
+        self.floor = None
+        self.peak = np.full(height, -120.0)
+
+    def _magnitude(self, frames, length):
+        start = (self.long - length) // 2
+        window = np.hanning(length)
+        spectrum = np.abs(np.fft.rfft(frames[:, start:start + length] * window, self.size))
+        spectrum *= 2 / window.sum()
+        low = np.floor(self.grid).astype(int)
+        part = self.grid - low
+        return spectrum[:, low] * (1 - part) + spectrum[:, low + 1] * part
 
     def feed(self, block):
+        """Return new columns, shaped (height, count), as 0-255 brightness."""
         self.pending = np.concatenate((self.pending, block))
-        while len(self.pending) >= len(self.window) + self.hop:
-            self.pending = self.pending[self.hop:]
-            spectrum = np.abs(np.fft.rfft(self.pending[:len(self.window)] * self.window, self.size))
-            db = 20 * np.log10(np.interp(self.grid, np.arange(len(spectrum)), spectrum) + 1e-4)
-            # Brightness is relative to the receiver noise, like the squelch.
-            yield (np.clip((db - np.median(db) - 3) / 37, 0, 1) * 255).astype(np.uint8)
+        count = max(0, (len(self.pending) - self.long) // self.hop)
+        frames = np.lib.stride_tricks.sliding_window_view(self.pending, self.long)[::self.hop][:count]
+        columns = np.zeros((count, len(self.grid)), dtype=np.uint8)
+        if not count:
+            return columns.T
+        # A long window gives a sharp pitch but smears dots together. A short
+        # one does the opposite. A tone is present only where both see it.
+        narrow = self._magnitude(frames, self.long)
+        level = 20 * np.log10(np.minimum(narrow, self._magnitude(frames, self.short)) + 1e-6)
+        noise = 20 * np.log10(np.median(narrow, axis=1) + 1e-6)
+        near = _spread(level, max(1, round(45 * self.rows_per_hz)))
+        # Key clicks spread far from a strong signal. Hide anything much
+        # weaker than the loudest tone within 250 Hz at the same moment.
+        skirt = _spread(level, round(250 * self.rows_per_hz)) - 24
+        for i in range(count):
+            # Follow the noise slowly, but jump when a silent input comes alive.
+            if self.floor is None or noise[i] > self.floor + 10:
+                self.floor = noise[i]
+            self.floor += 0.05 * (noise[i] - self.floor)
+            # Scale each pitch to its own recent peak (falling 20 dB/s), so
+            # weak and strong senders both show clear gaps.
+            self.peak = np.maximum(self.peak - 20 * self.COLUMN_SEC, near[i])
+            top = np.maximum(self.peak, self.floor + 22)
+            bottom = np.maximum(np.maximum(self.floor + 8, top - 14), skirt[i])
+            shade = np.clip((level[i] - bottom) / np.maximum(top - bottom, 1), 0, 1)
+            columns[i] = 255 * shade * np.clip(0.5 + (top - self.floor) / 70, 0, 1)
+        self.pending = self.pending[count * self.hop:]
+        return _spread(columns, 1).T  # Thicken traces to at least three rows.
 
 
 def dial_palette():
@@ -149,7 +194,7 @@ class Station:
 
 
 class Receiver:
-    WATERFALL = 420
+    WATERFALL = 500
     HEIGHT = 402
     AXIS = 66
     FAN = 64
@@ -214,8 +259,8 @@ class Receiver:
         root = self.root
         root.title("Morse receiver")
         root.configure(bg=CASE)
-        root.geometry("1120x700")
-        root.minsize(900, 600)
+        root.geometry("1200x700")
+        root.minsize(1000, 600)
         style = ttk.Style(root)
         style.theme_use("clam")
         style.configure(".", background=CASE, foreground=INK, font=self.ui, bordercolor="#9dada3",
@@ -375,8 +420,7 @@ class Receiver:
             for block in audio:
                 seconds += len(block) / rate
                 self.events.put(("clock", seconds))
-                for column in spectrum.feed(block):
-                    self.events.put(("column", column))
+                self.events.put(("columns", spectrum.feed(block)))
                 # Recordings decode faster than the window can draw them.
                 while recording and self.events.qsize() > 300 and not stop.is_set():
                     time.sleep(0.01)
@@ -411,9 +455,8 @@ class Receiver:
                 self.last_sound = self.clock
             return
         self.dirty = True
-        if kind == "column":
-            self.pixels[:, :-1] = self.pixels[:, 1:]
-            self.pixels[:, -1] = value
+        if kind == "columns":
+            self.pixels = np.concatenate((self.pixels, value), axis=1)[:, -self.WATERFALL:]
         elif kind == "clock":
             self.clock = value
         elif kind == "frequency":
