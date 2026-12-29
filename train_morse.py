@@ -3894,6 +3894,7 @@ class LiveChannel:
     drift_hz: float = 2.5
     observations: int = 0
     confirmed: bool = False
+    held: Optional[str] = ""  # Text not shown yet. None once the row is released.
 
     def matches(self, carrier, carriers):
         # A stable station suddenly changing pitch or level is more likely
@@ -3909,6 +3910,20 @@ class LiveChannel:
         self.drift_hz = max(self.drift_hz * 0.65, abs(self.carrier.hz - carrier.hz))
         self.carrier = carrier
         self.idle = 0
+
+    def release(self, text):
+        """Hold back a new row until it has more than the letters E, I and T.
+
+        Static and key clicks look like single dots and dashes. Real text soon
+        contains another letter, and then everything held so far is shown.
+        """
+        if self.held is None:
+            return text
+        self.held += text
+        if not self.held.strip("EIT \n"):
+            return ""
+        text, self.held = self.held, None
+        return text
 
     def confirm(self):
         # A single weak burst appears twice in overlapping windows. Keep
@@ -4065,7 +4080,7 @@ class LiveDecoder:
                 if key in seen:
                     events.put(("frequency", (key, round(channel.carrier.hz))))
                     events.put(("signal", (key, channel.tracker.wpm, channel.carrier.contrast_db)))
-                delta = self._infer(channel, audio, flush=expired)
+                delta = channel.release(self._infer(channel, audio, flush=expired))
                 if delta:
                     events.put(("text", (key, delta)))
                 if expired:
@@ -4093,7 +4108,7 @@ class LiveDecoder:
         for key, channel in channels.items():
             if not channel.confirmed:
                 continue
-            delta = self._infer(channel, np.empty(0, dtype=np.float32), flush=True)
+            delta = channel.release(self._infer(channel, np.empty(0, dtype=np.float32), flush=True))
             if delta:
                 events.put(("text", (key, delta)))
 

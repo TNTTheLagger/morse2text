@@ -285,6 +285,17 @@ class LiveDecoderTests(unittest.TestCase):
         self.assertEqual({value[1] for kind, value in events if kind == "frequency"}, {645})
         self.assertEqual(transcripts(events), {1: "CQ K"})
 
+    def test_row_of_clicks_has_no_text(self):
+        # Two strong clicks decode as dots. A real call at the same pitch
+        # keeps its leading E, I and T.
+        t = np.arange(400) / 8000
+        clicks = np.zeros(24000, dtype=np.float32)
+        for start in (6000, 12000):
+            clicks[start:start + 400] = 0.3 * np.sin(2 * np.pi * 800 * t)
+        self.assertEqual(transcripts(self.decode(clicks)), {})
+        call, _ = generate_morse_sample("TIE EI7A", pitch=800, speed=25, noise_type="none", seed=2)
+        self.assertEqual(transcripts(self.decode(call)), {1: "TIE EI7A"})
+
     def test_isolated_static_bursts_do_not_open_channels(self):
         rng = np.random.default_rng(33)
         audio = np.zeros(48000, dtype=np.float32)

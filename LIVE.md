@@ -55,6 +55,10 @@ lengths locally and re-keys the isolated signal near 24 WPM in the model's
 pitch range. This preserves short marks that would otherwise blur together in
 the model's 64 ms spectrogram window.
 
+Static and key clicks can look like single dots and dashes. A new row therefore
+stays without text until it contains a letter other than E, I or T. The held
+letters then appear with it.
+
 The bundled model uses 384 ms blocks. The receiver looks ahead one block
 to estimate timing, so the first analysis needs about 0.77 seconds of audio.
 Text latency also depends on character length and model buffering.
@@ -67,7 +71,7 @@ keying and irregular letter or word spaces can still cause errors.
 ## Check the decoder
 
 ```sh
-python -m unittest -v test_live
+python -m unittest -v test_live test_gui
 python benchmark_live.py
 ```
 
