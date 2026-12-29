@@ -140,8 +140,9 @@ DIGITS = list("0123456789")
 ALPHANUM = LETTERS + DIGITS
 PUNCT = list(".,?/=+-'!")
 
-CHAPTER_BUCKETS: Tuple[str, ...] = ("easy", "single", "med", "hard", "dead", "rand", "stream")
-ALL_VAL_BUCKETS: Tuple[str, ...] = ("easy", "single", "med", "hard", "dead", "rand", "stream", "long", "long1k")
+# [PATCHED: REAL_WORLD_CW_PHASE8_V1]
+CHAPTER_BUCKETS: Tuple[str, ...] = ("easy", "single", "med", "hard", "dead", "rand", "stream", "realcw")
+ALL_VAL_BUCKETS: Tuple[str, ...] = ("easy", "single", "med", "hard", "dead", "rand", "stream", "realcw", "long", "long1k")
 
 
 def generate_mixed_text(rng: np.random.Generator, target_chars: int) -> str:
@@ -321,7 +322,147 @@ def generate_single_lead_text(rng: np.random.Generator, target_chars: int) -> st
     return text
 
 
+def _make_real_callsign(rng: np.random.Generator) -> str:
+    prefixes = [
+        "W", "K", "N", "AA", "AB", "VE", "VA", "G", "M", "DL", "DK", "DF", "DJ",
+        "IK", "IZ", "I", "F", "ON", "PA", "SM", "OH", "LA", "SP", "OK", "OM",
+        "HA", "HG", "OE", "HB", "EA", "CT", "LZ", "YO", "YU", "S5", "9A",
+        "RZ", "UA", "UR", "JA", "JH", "VK", "ZL", "PY", "LU", "ZS",
+    ]
+    pfx = str(rng.choice(prefixes))
+    if pfx in ("9A",):
+        dig = str(rng.integers(0, 10))
+    else:
+        dig = str(rng.integers(0, 10))
+    suf = "".join(rng.choice(LETTERS, size=int(rng.integers(1, 4))))
+    call = f"{pfx}{dig}{suf}"
+    if rng.random() < 0.14:
+        call += str(rng.choice(["/P", "/M", "/QRP", "/MM"]))
+    return call
+
+
+def generate_real_cw_text(rng: np.random.Generator, target_chars: int) -> str:
+    """
+    Phase 8 Real-World CW text generator:
+    45% authentic HF CW QSOs, CQ calls, contest exchanges & ragchew (with prosigns & '\\n' turns),
+    25% zero-prior arbitrary random sequences, 15% single-char lead, 15% mixed ham/random.
+    """
+    target_chars = max(4, int(target_chars))
+    r = rng.random()
+    if r < 0.25:
+        return generate_arbitrary_random_text(rng, target_chars)
+    if r < 0.40:
+        return generate_single_lead_text(rng, target_chars)
+    if r < 0.55:
+        return generate_mixed_text(rng, target_chars)
+
+    names = [
+        "ANDY", "TOM", "BOB", "MAX", "HANS", "PIETRO", "LUCA", "JAN", "PETR",
+        "ANNA", "EVA", "MIKE", "JOHN", "ALEX", "SERGEY", "DAVE", "PAUL", "LARS",
+    ]
+    cities = [
+        "ROMA", "BERLIN", "MUNICH", "LONDON", "PARIS", "WIEN", "PRAGUE",
+        "BUDAPEST", "WARSAW", "MILANO", "OSLO", "TOKYO", "BOSTON", "DALLAS",
+    ]
+    rigs = ["IC7300", "FT991A", "KX3", "K3", "TS590", "FT817", "QCX", "FLEX"]
+    ants = ["DIPOLE", "YAGI", "EFHW", "VERTICAL", "LOOP", "INV V", "BEAM"]
+    wxs = ["SUNNY", "CLOUDY", "RAIN", "WINDY", "COLD", "CLEAR", "SNOW", "WARM"]
+    rsts = ["599", "5NN", "579", "589", "559", "59N", "449", "569"]
+
+    c1 = _make_real_callsign(rng)
+    c2 = _make_real_callsign(rng)
+    n1 = str(rng.choice(names))
+    n2 = str(rng.choice(names))
+
+    segments: List[str] = []
+    cur_len = 0
+    while cur_len < target_chars:
+        kind = str(
+            rng.choice(
+                ["cq", "qso_report", "ragchew", "contest", "turn_reply", "signoff"],
+                p=[0.18, 0.22, 0.22, 0.14, 0.14, 0.10],
+            )
+        )
+        if kind == "cq":
+            c_call = _make_real_callsign(rng)
+            seg = str(
+                rng.choice(
+                    [
+                        f"CQ CQ CQ DE {c_call} {c_call} PSE K",
+                        f"CQ DX DE {c_call} {c_call} + K",
+                        f"CQ TEST {c_call} {c_call}",
+                        f"CQ POTA DE {c_call} {c_call} K",
+                    ]
+                )
+            )
+        elif kind == "qso_report":
+            rst = str(rng.choice(rsts))
+            rig = str(rng.choice(rigs))
+            pwr = int(rng.choice([5, 10, 25, 50, 100, 400]))
+            ant = str(rng.choice(ants))
+            seg = str(
+                rng.choice(
+                    [
+                        f"{c1} DE {c2} = GM DR {n1} TKS FER CALL = UR RST {rst} {rst} = NAME {n2} QTH {rng.choice(cities)} = HW? +",
+                        f"R {c2} DE {c1} = FB SIG HR = RIG {rig} PWR {pwr}W ANT {ant} = WX {rng.choice(wxs)} TEMP {int(rng.integers(-5, 32))}C =",
+                        f"UR RST {rst} ES SOLID COPY HR = QTH NR {rng.choice(cities)} = PSE KN",
+                    ]
+                )
+            )
+        elif kind == "ragchew":
+            seg = str(
+                rng.choice(
+                    [
+                        f"FB DR {n1} MNI TKS FOR KIND WISHES ES NICE QSO",
+                        f"PERFETTO {n1} A PRESTO 73 CIAO",
+                        f"VY NICE QSO HPE CUAGN SOON 73 ES GL",
+                        f"SORRY QRM PSE QRS AGN? NR {int(rng.integers(1, 999))}",
+                        f"LKG FWD TO NX ONE = ALL THE BEST TO U ES FAMILY =",
+                        f"SRI QSB HR BUT SOLID COPY = TNX FER INFO =",
+                    ]
+                )
+            )
+        elif kind == "contest":
+            nr = f"{int(rng.integers(1, 999)):03d}"
+            c_dx = _make_real_callsign(rng)
+            seg = str(
+                rng.choice(
+                    [
+                        f"{c_dx} 5NN {nr} TU",
+                        f"TU {c_dx} 599 {nr} BK",
+                        f"R 5NN {nr} {nr} K",
+                        f"QRZ? DE {c1} TEST",
+                    ]
+                )
+            )
+        elif kind == "turn_reply":
+            rst = str(rng.choice(rsts))
+            seg = f"{c1} DE {c2} KN\nR {c2} DE {c1} = TU {n2} UR {rst} ="
+        else:
+            seg = str(
+                rng.choice(
+                    [
+                        f"HPE CUAGN 73 + {c1} DE {c2} SK",
+                        f"MNI TKS DR {n1} 73 73 TU E E",
+                        f"VY 73 ES BEST DX + {c2} DE {c1} K",
+                    ]
+                )
+            )
+
+        sep = "\n" if (segments and rng.random() < 0.30) else " "
+        segments.append((sep if segments else "") + seg)
+        cur_len += len(seg) + 1
+
+    text = "".join(segments).strip()
+    if len(text) > target_chars:
+        cut = text[:target_chars].rstrip()
+        text = cut if cut else text[:target_chars]
+    return text if text else str(rng.choice(ALL_MORSE_CHARS))
+
+
 def generate_text_for_mode(rng: np.random.Generator, target_chars: int, text_mode: str) -> str:
+    if text_mode == "real_cw":
+        return generate_real_cw_text(rng, target_chars)
     if text_mode == "single_lead":
         return generate_single_lead_text(rng, target_chars)
     if text_mode == "pure_random":
@@ -1078,6 +1219,7 @@ class CurriculumStage:
     char_len_range: Optional[Tuple[int, int]] = None
     difficulty_mix: bool = False
     max_batch_size: Optional[int] = None
+    p_real_cw: float = 0.0
 
 
 CURRICULUM_STAGES: List[CurriculumStage] = [
@@ -1196,24 +1338,25 @@ CURRICULUM_STAGES: List[CurriculumStage] = [
         max_batch_size=4,
     ),
     CurriculumStage(
-        name="Phase 8: Final Challenge (All Chapters, Mixed Lengths & Full Validation Suite)",
-        wpm_range=(6.0, 42.0),
-        pitch_range=(300.0, 1200.0),
-        snr_range=(-6.0, 18.0),
-        noise_types=("none", "white", "pink", "brown", "crackle", "qsb", "mixed"),
-        p_speed_dev=0.75,
-        p_drift=0.60,
-        p_farnsworth=0.25,
-        long_pause_prob=0.15,
-        long_pause_sec=(1.5, 4.0),
+        name="Phase 8: Real-World On-Air CW (Human Fists, SDR AGC, Bandpass, QRM & QSOs)",
+        wpm_range=(8.0, 38.0),
+        pitch_range=(320.0, 1180.0),
+        snr_range=(-6.0, 22.0),
+        noise_types=("white", "pink", "brown", "crackle", "qsb", "mixed"),
+        p_speed_dev=0.95,
+        p_drift=0.65,
+        p_farnsworth=0.18,
+        long_pause_prob=0.18,
+        long_pause_sec=(1.2, 4.0),
         pad_sec=(0.15, 2.5),
-        p_dead_air=0.08,
+        p_dead_air=0.06,
         empty_duration_sec=(1.5, 5.0),
-        target_sec_range=(3.0, 90.0),
-        text_mode="both",
-        char_len_range=(15, 350),
-        difficulty_mix=True,
-        max_batch_size=4,
+        target_sec_range=(4.0, 45.0),
+        text_mode="real_cw",
+        char_len_range=(20, 180),
+        difficulty_mix=False,
+        max_batch_size=8,
+        p_real_cw=0.88,
     ),
 ]
 
@@ -1243,7 +1386,7 @@ def _sample_clip_params(
     stage: CurriculumStage,
     count: int,
     rng: np.random.Generator,
-) -> Tuple[List[str], List[float], List[float], List[Optional[float]], List[str], List[bool], List[bool], List[bool]]:
+) -> Tuple[List[str], List[float], List[float], List[Optional[float]], List[str], List[bool], List[bool], List[bool], List[bool]]:
     if not stage.difficulty_mix:
         wpms = rng.uniform(stage.wpm_range[0], stage.wpm_range[1], size=count).tolist()
         pitches = rng.uniform(stage.pitch_range[0], stage.pitch_range[1], size=count).tolist()
@@ -1252,6 +1395,7 @@ def _sample_clip_params(
         speed_devs = (rng.random(count) < stage.p_speed_dev).tolist()
         drifts = (rng.random(count) < stage.p_drift).tolist()
         farnsworths = (rng.random(count) < stage.p_farnsworth).tolist()
+        real_cws = (rng.random(count) < stage.p_real_cw).tolist()
         min_chars = 1 if stage.text_mode == "pure_random" else 4
         texts: List[str] = []
         for i in range(count):
@@ -1259,12 +1403,18 @@ def _sample_clip_params(
                 texts.append("")
             elif stage.char_len_range is not None:
                 est_chars = int(rng.integers(stage.char_len_range[0], stage.char_len_range[1] + 1))
+                max_sec = float(stage.target_sec_range[1])
+                fw_mult = 2.0 if farnsworths[i] else 1.0
+                est_sec_per_char = (6.5 + 3.5 * fw_mult) * (1.2 / max(wpms[i], 1.0))
+                max_chars_for_dur = max(20, int(max_sec / max(est_sec_per_char, 1e-3)))
+                if est_chars > max_chars_for_dur:
+                    est_chars = max_chars_for_dur
                 texts.append(generate_text_for_mode(rng, target_chars=est_chars, text_mode=stage.text_mode))
             else:
                 target_sec = float(rng.uniform(*stage.target_sec_range))
                 est_chars = int(np.clip(round((wpms[i] * 5.0 / 60.0) * target_sec), min_chars, 28))
                 texts.append(generate_text_for_mode(rng, target_chars=est_chars, text_mode=stage.text_mode))
-        return texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths
+        return texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths, real_cws
 
     texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths = [], [], [], [], [], [], [], []
     lo_ch, hi_ch = stage.char_len_range if stage.char_len_range is not None else (100, 500)
@@ -1311,7 +1461,8 @@ def _sample_clip_params(
         speed_devs.append(sdev)
         drifts.append(drift)
         farnsworths.append(fw)
-    return texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths
+    real_cws = (rng.random(count) < stage.p_real_cw).tolist()
+    return texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths, real_cws
 
 
 @torch.no_grad()
@@ -1323,7 +1474,7 @@ def generate_gpu_batch(
     device: torch.device,
     return_meta: bool = False,
 ) -> Dict[str, Any]:
-    texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths = _sample_clip_params(
+    texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths, real_cws = _sample_clip_params(
         stage, batch_size, rng
     )
 
@@ -1345,6 +1496,7 @@ def generate_gpu_batch(
         seed=int(rng.integers(0, 2**31 - 1)),
         device=device,
         return_meta=return_meta,
+        real_cw=real_cws,
     )
 
     specs, token_lengths = frontend.forward_batch(audio_b, lengths)
@@ -1523,13 +1675,13 @@ class BucketedBatchGenerator:
         self, stage: CurriculumStage, batch_size: int, rng: np.random.Generator
     ) -> None:
         n = batch_size * self.pool_batches
-        texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths = _sample_clip_params(
+        texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths, real_cws = _sample_clip_params(
             stage, n, rng
         )
         items: List[Tuple[float, Any, ...]] = []
         for i in range(n):
             est_sec = _estimate_clip_sec(texts[i], wpms[i], farnsworths[i], stage)
-            items.append((est_sec, texts[i], pitches[i], wpms[i], snrs[i], noise_types[i], speed_devs[i], drifts[i], farnsworths[i]))
+            items.append((est_sec, texts[i], pitches[i], wpms[i], snrs[i], noise_types[i], speed_devs[i], drifts[i], farnsworths[i], real_cws[i]))
 
         items.sort(key=lambda row: row[0])
         if stage.char_len_range is not None:
@@ -1563,7 +1715,7 @@ class BucketedBatchGenerator:
         if not self._pending:
             self._refill(stage, batch_size, rng)
         chunk = self._pending.pop()
-        _, texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths = zip(*chunk)
+        _, texts, pitches, wpms, snrs, noise_types, speed_devs, drifts, farnsworths, real_cws = zip(*chunk)
 
         audio_b, lengths, clean_texts, _ = generate_morse_batch(
             texts=list(texts),
@@ -1583,6 +1735,7 @@ class BucketedBatchGenerator:
             seed=int(rng.integers(0, 2**31 - 1)),
             device=device,
             return_meta=False,
+            real_cw=list(real_cws),
         )
         align_tok = 32 if device.type == "cuda" else 8
         specs, token_lengths = frontend.forward_batch(audio_b, lengths, align_tokens=align_tok)
@@ -1979,6 +2132,126 @@ def build_long1k_validation_set(
     return items_1k
 
 
+def build_realcw_validation_set(
+    frontend: CausalSpectrogramFrontend,
+    samples: int = 60,
+    device: torch.device = torch.device("cpu"),
+    seed: int = 2026,
+) -> List[Dict[str, Any]]:
+    """
+    Builds a deterministic Real-World On-Air CW validation suite (`realcw` bucket)
+    evaluated in Phase 8: human fists (paddle/weighted/straight/bug), SDR bandpass
+    filters, AGC pumping, QRM interferers, birdies, QSB/flutter, 2-station QSOs,
+    pure random anti-hallucination clips, and real-noise dead air.
+    """
+    rng = np.random.default_rng(seed + 20000)
+    count = max(10, int(samples))
+    stage = CURRICULUM_STAGES[7]
+    items: List[Dict[str, Any]] = []
+
+    gen_bs = 4
+    for start in range(0, count, gen_bs):
+        cur_bs = min(gen_bs, count - start)
+        texts, pitches, wpms, snrs, nts, sdevs, drifts, fws = [], [], [], [], [], [], [], []
+        for j in range(cur_bs):
+            idx = start + j
+            wpm = float(rng.uniform(*stage.wpm_range))
+            pitch = float(rng.uniform(*stage.pitch_range))
+            nt = str(rng.choice(stage.noise_types))
+            snr = float(rng.uniform(*stage.snr_range))
+            fw = bool(rng.random() < stage.p_farnsworth)
+            if idx % 15 == 14:
+                # ~6.7% real-SDR dead air (band noise + optional birdie/filter/AGC)
+                txt = ""
+            else:
+                ch_len = int(rng.integers(35, 165))
+                max_sec = float(stage.target_sec_range[1])
+                fw_mult = 2.0 if fw else 1.0
+                est_sec_per_char = (6.5 + 3.5 * fw_mult) * (1.2 / max(wpm, 1.0))
+                ch_len = min(ch_len, max(25, int(max_sec / max(est_sec_per_char, 1e-3))))
+                if idx % 5 == 4:
+                    txt = generate_arbitrary_random_text(rng, target_chars=ch_len)
+                elif idx % 5 == 3:
+                    txt = generate_single_lead_text(rng, target_chars=ch_len)
+                else:
+                    txt = generate_real_cw_text(rng, target_chars=ch_len)
+            texts.append(txt)
+            pitches.append(pitch)
+            wpms.append(wpm)
+            snrs.append(snr)
+            nts.append(nt)
+            sdevs.append(True)
+            drifts.append(bool(rng.random() < stage.p_drift))
+            fws.append(fw)
+
+        audio_b, lengths, clean_texts, metas = generate_morse_batch(
+            texts=texts,
+            pitches=pitches,
+            speeds=wpms,
+            noise_intensities=snrs,
+            noise_types=nts,
+            speed_deviations=sdevs,
+            drifts=drifts,
+            farnsworth=fws,
+            long_pause_prob=stage.long_pause_prob,
+            long_pause_sec=stage.long_pause_sec,
+            long_pause_token="\n",
+            sample_rate=frontend.cfg.sample_rate,
+            pad_sec=stage.pad_sec,
+            empty_duration_sec=stage.empty_duration_sec,
+            seed=int(rng.integers(0, 2**31 - 1)),
+            device=device,
+            return_meta=True,
+            real_cw=[True] * cur_bs,
+        )
+        specs_g, tok_lens_g = frontend.forward_batch(audio_b, lengths)
+        specs_cpu = specs_g.cpu()
+        tok_lens_cpu = tok_lens_g.cpu()
+        assert metas is not None
+        for i in range(cur_bs):
+            t_mel = int(tok_lens_cpu[i].item()) * 2
+            spec_i = specs_cpu[i, :, :, :t_mel].clone()
+            text_i = clean_texts[i]
+            meta_i = dict(metas[i])
+            meta_i["char_len"] = len(text_i)
+            items.append(
+                {
+                    "spec": spec_i,
+                    "targets": torch.tensor(encode_text(text_i), dtype=torch.long),
+                    "text": text_i,
+                    "meta": meta_i,
+                    "bucket": "realcw",
+                    "streaming_eval": False,
+                }
+            )
+        del audio_b, lengths, specs_g, tok_lens_g, specs_cpu, tok_lens_cpu
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return items
+
+
+def _format_realcw_meta_tags(m: Dict[str, Any]) -> str:
+    if not m.get("real_cw"):
+        return ""
+    tags: List[str] = []
+    fist = m.get("fist")
+    if fist and fist != "dead_air":
+        tags.append(fist.replace("_key", "").replace("paddle_", "pad-"))
+    if m.get("two_station"):
+        tags.append("2-TX")
+    if m.get("qrm"):
+        tags.append("QRM")
+    if m.get("birdie"):
+        tags.append("birdie")
+    if m.get("agc"):
+        tags.append("AGC")
+    bw = m.get("bw_hz", 0)
+    if bw:
+        tags.append(f"BW{bw}")
+    return (" | " + ",".join(tags)) if tags else ""
+
+
 def collate_val_items(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     max_mel = max(item["spec"].size(-1) for item in items)
     if max_mel < 2:
@@ -2262,11 +2535,14 @@ class MorseTrainingGUI:
     TEAL = "#2dd4bf"
     ROSE = "#fb7185"
     LIME = "#a3e635"
+    GOLD = "#fde047"
 
+    # [PATCHED: CHAPTER_NAV_BUTTONS_V1]
     def __init__(
         self,
         event_queue: "queue.Queue[Dict[str, Any]]",
         stop_event: threading.Event,
+        command_queue: Optional["queue.Queue[Dict[str, Any]]"] = None,
     ) -> None:
         import tkinter as tk
         from tkinter import ttk
@@ -2275,6 +2551,7 @@ class MorseTrainingGUI:
         self.ttk = ttk
         self.event_queue = event_queue
         self.stop_event = stop_event
+        self.command_queue = command_queue
 
         if sys.platform == "win32":
             try:
@@ -2325,6 +2602,7 @@ class MorseTrainingGUI:
         self.bucket_buttons: Dict[str, tk.Button] = {}
         self.kpi_vars: Dict[str, tk.StringVar] = {}
         self._training_finished = False
+        self._phase_switch_pending = True
 
         self._build_layout()
         self.root.after(50, self._poll_events)
@@ -2354,11 +2632,27 @@ class MorseTrainingGUI:
         right_h = tk.Frame(header, bg=self.PANEL)
         right_h.pack(side="right", padx=14, pady=10)
 
+        self.prev_phase_btn = tk.Button(
+            right_h, text="◀ Prev", command=lambda: self._request_phase_shift(-1),
+            bg="#1e293b", fg=self.TEXT, activebackground="#334155", activeforeground="#ffffff",
+            disabledforeground="#475569", relief="flat", font=("Segoe UI", 9, "bold"),
+            padx=9, pady=4, cursor="arrow", state="disabled",
+        )
+        self.prev_phase_btn.pack(side="left", padx=(0, 4))
+
         self.phase_badge = tk.Label(
             right_h, text="PHASE —", bg="#1e293b", fg=self.CYAN,
             font=("Segoe UI", 9, "bold"), padx=10, pady=4,
         )
-        self.phase_badge.pack(side="left", padx=(0, 8))
+        self.phase_badge.pack(side="left", padx=(0, 4))
+
+        self.next_phase_btn = tk.Button(
+            right_h, text="Next ▶", command=lambda: self._request_phase_shift(+1),
+            bg="#1e293b", fg=self.TEXT, activebackground="#334155", activeforeground="#ffffff",
+            disabledforeground="#475569", relief="flat", font=("Segoe UI", 9, "bold"),
+            padx=9, pady=4, cursor="arrow", state="disabled",
+        )
+        self.next_phase_btn.pack(side="left", padx=(0, 8))
 
         self.status_badge = tk.Label(
             right_h, text="STARTING", bg="#1e293b", fg=self.AMBER,
@@ -2445,6 +2739,7 @@ class MorseTrainingGUI:
         self.cer_chart.add_series("dead", "Dead", self.PURPLE, width=1.4)
         self.cer_chart.add_series("rand", "Rand", self.PINK, width=1.4)
         self.cer_chart.add_series("stream", "Stream", self.TEAL, width=1.6)
+        self.cer_chart.add_series("realcw", "RealCW", self.GOLD, width=2.2)
         self.cer_chart.add_series("long", "Long100", self.ORANGE, width=1.8)
         self.cer_chart.add_series("long1k", "Long1k", self.ROSE, width=1.8)
         self.cer_chart.canvas.grid(row=1, column=0, sticky="nsew")
@@ -2475,7 +2770,7 @@ class MorseTrainingGUI:
         for b_key, b_lbl in [
             ("all", "All"), ("easy", "Easy"), ("single", "1-Ch"), ("med", "Med"),
             ("hard", "Hard"), ("dead", "Dead"), ("rand", "Rand"),
-            ("stream", "Stream"), ("long", "Long 100"), ("long1k", "Long 1k"),
+            ("stream", "Stream"), ("realcw", "RealCW"), ("long", "Long 100"), ("long1k", "Long 1k"),
         ]:
             btn = tk.Button(
                 fbar, text=b_lbl, command=lambda k=b_key: self._set_bucket_filter(k),
@@ -2537,6 +2832,7 @@ class MorseTrainingGUI:
         self.val_text.tag_config("b_dead", foreground="#c084fc", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_rand", foreground="#f472b6", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_stream", foreground="#2dd4bf", font=("Consolas", 8, "bold"))
+        self.val_text.tag_config("b_realcw", foreground="#fde047", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_long", foreground="#fb923c", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("b_long1k", foreground="#fb7185", font=("Consolas", 8, "bold"))
         self.val_text.tag_config("cer_good", foreground="#4ade80", font=("Consolas", 8, "bold"))
@@ -2574,11 +2870,45 @@ class MorseTrainingGUI:
             else:
                 btn.configure(bg="#1e293b", fg=self.MUTED)
 
+    def _refresh_phase_buttons(self) -> None:
+        can_control = (
+            self.command_queue is not None
+            and not self._training_finished
+            and not self._phase_switch_pending
+        )
+        prev_ok = can_control and self.current_phase > 1
+        next_ok = can_control and self.current_phase < self.total_phases
+        self.prev_phase_btn.configure(
+            state="normal" if prev_ok else "disabled",
+            cursor="hand2" if prev_ok else "arrow",
+        )
+        self.next_phase_btn.configure(
+            state="normal" if next_ok else "disabled",
+            cursor="hand2" if next_ok else "arrow",
+        )
+
+    def _request_phase_shift(self, delta: int) -> None:
+        if self.command_queue is None or self._training_finished or self._phase_switch_pending:
+            return
+        target = max(1, min(self.total_phases, self.current_phase + delta))
+        if target == self.current_phase:
+            self._refresh_phase_buttons()
+            return
+        self._phase_switch_pending = True
+        self._refresh_phase_buttons()
+        self.status_badge.configure(text="SWITCHING...", fg=self.AMBER)
+        self.footer_var.set(
+            f"Switching to Phase {target}/{self.total_phases} — finishing current step..."
+        )
+        self.command_queue.put({"type": "set_phase", "phase": target})
+
     def _request_stop(self) -> None:
         if self._training_finished:
             self.root.destroy()
             return
         self.stop_event.set()
+        self._phase_switch_pending = True
+        self._refresh_phase_buttons()
         self.status_badge.configure(text="STOPPING...", fg=self.RED)
         self.stop_btn.configure(state="disabled", text="Stopping...")
         self.footer_var.set("Stop requested — finishing current step and saving checkpoint...")
@@ -2644,7 +2974,8 @@ class MorseTrainingGUI:
             m = item["meta"]
             snr_str = "clean" if m["snr_db"] is None else f"{m['snr_db']:+.1f}dB"
             lp_str = f" | {m['num_long_pauses']}p" if m.get("num_long_pauses", 0) > 0 else ""
-            len_str = f" | {len(item['ref'])}ch" if bucket in ("stream", "long", "long1k") else ""
+            len_str = f" | {len(item['ref'])}ch" if bucket in ("stream", "realcw", "long", "long1k") else ""
+            rcw_str = _format_realcw_meta_tags(m)
             cer_tag = "cer_good" if cer == 0.0 else ("cer_mid" if cer <= 0.15 else "cer_bad")
 
             w.insert("end", f"#{idx:03d} ", "meta")
@@ -2652,7 +2983,7 @@ class MorseTrainingGUI:
             w.insert(
                 "end",
                 f"{m['wpm_target']:4.1f} WPM │ {m['pitch_hz']:6.1f} Hz │ "
-                f"{m['noise_type']:<7} ({snr_str}{lp_str}{len_str}) │ Loss {loss_i:.4f} │ ",
+                f"{m['noise_type']:<7} ({snr_str}{lp_str}{len_str}{rcw_str}) │ Loss {loss_i:.4f} │ ",
                 "meta",
             )
             w.insert("end", f"CER {cer:5.1%}\n", cer_tag)
@@ -2732,15 +3063,30 @@ class MorseTrainingGUI:
                 elif etype == "stage":
                     p_idx = ev["phase_idx"]
                     self.current_phase = p_idx
+                    self._phase_switch_pending = False
+                    self.status_badge.configure(text="TRAINING", fg=self.GREEN)
                     if self.unlimited_mode:
-                        self.phase_badge.configure(text=f"PHASE {p_idx}/{self.total_phases} • 0/{self.mastery_epochs} ✓")
+                        self.phase_badge.configure(
+                            text=f"PHASE {p_idx}/{self.total_phases} • 0/{self.mastery_epochs} ✓",
+                            fg=self.CYAN,
+                        )
                     else:
-                        self.phase_badge.configure(text=f"PHASE {p_idx}/{self.total_phases}")
+                        self.phase_badge.configure(
+                            text=f"PHASE {p_idx}/{self.total_phases}",
+                            fg=self.CYAN,
+                        )
+                    self._refresh_phase_buttons()
                     self.footer_var.set(f"Curriculum -> {ev['name']}")
                     if ev["epoch"] > 1:
                         self.cer_chart.add_vline(ev["epoch"], f"P{p_idx}")
                         self.loss_chart.add_vline(ev["global_step"], f"P{p_idx}")
                         needs_chart_redraw = True
+
+                elif etype == "phase_sync":
+                    self.current_phase = int(ev["phase_idx"])
+                    self._phase_switch_pending = False
+                    self.status_badge.configure(text="TRAINING", fg=self.GREEN)
+                    self._refresh_phase_buttons()
 
                 elif etype == "step":
                     ep = ev["epoch"]
@@ -2793,11 +3139,12 @@ class MorseTrainingGUI:
                     active_bks = ev.get("active_buckets", ())
                     is_final = bool(ev.get("is_final_challenge", False))
                     if is_final:
+                        rcw_str = f", RealCW {b_cer['realcw']:.1%}" if math.isfinite(b_cer["realcw"]) else ""
                         l1k_str = f", Long1k {b_cer['long1k']:.1%}" if math.isfinite(b_cer["long1k"]) else ""
                         st_str = f", Stream {b_cer['stream']:.1%}" if math.isfinite(b_cer["stream"]) else ""
                         l100_str = f", Long100 {b_cer['long']:.1%}" if math.isfinite(b_cer["long"]) else ""
                         self.val_title_var.set(
-                            f"LIVE VALIDATION — Epoch {ep:02d} [FINAL CHALLENGE] (CER {ev['cer']:.2%}{st_str}{l100_str}{l1k_str})"
+                            f"LIVE VALIDATION — Epoch {ep:02d} [REAL-WORLD CW] (CER {ev['cer']:.2%}{rcw_str}{st_str}{l100_str}{l1k_str})"
                         )
                     else:
                         act_tag = ", ".join(b.upper() for b in active_bks) if active_bks else "ACTIVE"
@@ -2809,7 +3156,7 @@ class MorseTrainingGUI:
                     star = " ★ Best" if ev["improved"] else ""
                     short_labels = [
                         ("easy", "E"), ("single", "1C"), ("med", "M"), ("hard", "H"),
-                        ("dead", "D"), ("rand", "R"), ("stream", "S"), ("long", "L100"), ("long1k", "L1k"),
+                        ("dead", "D"), ("rand", "R"), ("stream", "S"), ("realcw", "RCW"), ("long", "L100"), ("long1k", "L1k"),
                     ]
                     loss_parts = [
                         f"{lbl} {b_loss[k]:.4f}"
@@ -2823,6 +3170,7 @@ class MorseTrainingGUI:
 
                 elif etype == "done":
                     self._training_finished = True
+                    self._refresh_phase_buttons()
                     stopped = ev.get("stopped", False)
                     mastered = ev.get("mastered", False)
                     if "total_audio_sec" in ev:
@@ -2845,6 +3193,7 @@ class MorseTrainingGUI:
 
                 elif etype == "error":
                     self._training_finished = True
+                    self._refresh_phase_buttons()
                     self.status_badge.configure(text="ERROR", fg=self.RED)
                     self.stop_btn.configure(state="normal", text="Close Window")
                     self.footer_var.set(f"Error: {ev['message']}")
@@ -2958,11 +3307,11 @@ def evaluate_validation(
     eval_batched_group(regular_items, max_bs=max(1, min(batch_size, 32)), max_tokens=8192)
     eval_batched_group(stream_items, max_bs=max(1, min(batch_size, 4)), max_tokens=8192)
 
-    # Exact O(1)-memory streaming evaluation for super-long 100-char clips
+    # Vectorized O(T) sliding-window evaluation for super-long 100/1000-char clips
     for item in long_items:
         spec = item["spec"].unsqueeze(0).to(device, non_blocking=use_amp)  # (1, 1, F, T_mel)
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            logits = model.forward_streaming_full(spec)  # (1, T_tok, V)
+            logits = model(spec)  # uses exact left_chunks=16 window mask in 1 GPU pass
         tok_len = torch.tensor([logits.size(1)], dtype=torch.long, device=device)
         targets = item["targets"].to(device, non_blocking=use_amp)
         tgt_len = torch.tensor([targets.numel()], dtype=torch.long, device=device)
@@ -3037,6 +3386,7 @@ def run_training(
     logger: logging.Logger,
     event_queue: Optional["queue.Queue[Dict[str, Any]]"] = None,
     stop_event: Optional[threading.Event] = None,
+    command_queue: Optional["queue.Queue[Dict[str, Any]]"] = None,
 ) -> None:
     def emit(payload: Dict[str, Any]) -> None:
         if event_queue is not None:
@@ -3044,6 +3394,19 @@ def run_training(
 
     def should_stop() -> bool:
         return stop_event is not None and stop_event.is_set()
+
+    def poll_phase_command() -> Optional[int]:
+        if command_queue is None:
+            return None
+        requested: Optional[int] = None
+        while True:
+            try:
+                cmd = command_queue.get_nowait()
+            except queue.Empty:
+                break
+            if cmd.get("type") == "set_phase":
+                requested = int(cmd["phase"])
+        return requested
 
     try:
         device = resolve_device(args.device)
@@ -3147,9 +3510,8 @@ def run_training(
                 ckpt_num_phases = int(ckpt.get("num_phases", 6))
                 if args.start_phase is not None:
                     new_phase = max(1, min(total_phases, int(args.start_phase)))
-                    if new_phase != current_phase:
-                        best_cer = float("inf")
-                        best_val_loss = float("inf")
+                    best_cer = float("inf")
+                    best_val_loss = float("inf")
                     current_phase = new_phase
                     mastery_streak = 0
                     if plateau_sched is not None:
@@ -3213,13 +3575,13 @@ def run_training(
             ],
         )
 
-        n_reg_chapters = len(CHAPTER_BUCKETS) - 1
+        n_reg_chapters = sum(1 for b in CHAPTER_BUCKETS if b not in ("stream", "realcw"))
         total_val_regular = args.val_samples * n_reg_chapters
         logger.info(
             f"Building fixed validation suite ({args.val_samples} samples/bucket × {n_reg_chapters} chapters "
             f"[{args.val_min_chars}–{args.val_max_chars}ch] = {total_val_regular} clips + "
-            f"{args.val_long_samples} stream 100–500ch clips "
-            f"+ 2× 100ch clips; 10× 1000ch evals enabled in Phase {total_phases})..."
+            f"{args.val_long_samples} stream 100–500ch clips + 2× 100ch clips; "
+            f"{args.val_realcw_samples}× RealCW + 10× 1000ch evals enabled in Phase {total_phases})..."
         )
         t_val_build = time.perf_counter()
         val_items = build_fixed_validation_set(
@@ -3232,6 +3594,7 @@ def run_training(
             char_len_range=(args.val_min_chars, args.val_max_chars),
         )
         long1k_val_items: Optional[List[Dict[str, Any]]] = None
+        realcw_val_items: Optional[List[Dict[str, Any]]] = None
         logger.info(f"Validation suite ready ({len(val_items)} clips) in {time.perf_counter() - t_val_build:.2f}s.")
 
         emit(
@@ -3273,6 +3636,32 @@ def run_training(
                 train_model = model
 
         batch_gen = BucketedBatchGenerator(pool_batches=16)
+        manual_phase_override: Optional[int] = None
+
+        def apply_manual_phase_switch(target_phase: int) -> bool:
+            nonlocal current_phase, mastery_streak, best_cer, best_val_loss, manual_phase_override
+            new_phase = max(1, min(total_phases, int(target_phase)))
+            if new_phase == current_phase:
+                return False
+            old_phase = current_phase
+            current_phase = new_phase
+            if not unlimited_mode:
+                manual_phase_override = new_phase
+            mastery_streak = 0
+            best_cer = float("inf")
+            best_val_loss = float("inf")
+            if plateau_sched is not None:
+                plateau_sched.num_bad_epochs = 0
+                plateau_sched.best = float("inf")
+            rebound_lr = max(optimizer.param_groups[0]["lr"], args.lr * 0.5)
+            for pg in optimizer.param_groups:
+                pg["lr"] = rebound_lr
+            direction = "NEXT" if new_phase > old_phase else "PREV"
+            logger.info(
+                f"  >> MANUAL CHAPTER SWITCH ({direction}): Phase {old_phase}/{total_phases} -> "
+                f"Phase {current_phase}/{total_phases} (streak reset to 0, LR={rebound_lr:.2e})"
+            )
+            return True
 
         while True:
             epoch += 1
@@ -3284,16 +3673,39 @@ def run_training(
                 epoch -= 1
                 break
 
+            req_phase = poll_phase_command()
+            if req_phase is not None:
+                if not apply_manual_phase_switch(req_phase):
+                    emit({"type": "phase_sync", "phase_idx": current_phase})
+
             if unlimited_mode:
                 phase_idx = current_phase
                 stage = CURRICULUM_STAGES[phase_idx - 1]
+            elif manual_phase_override is not None:
+                phase_idx = manual_phase_override
+                stage = CURRICULUM_STAGES[phase_idx - 1]
+                current_phase = phase_idx
             else:
                 assert args.epochs is not None
                 phase_idx, stage = get_stage_for_epoch(epoch, args.epochs, use_curriculum=args.curriculum)
                 current_phase = phase_idx
 
-            phase6_cap = args.phase6_batch_size if stage.max_batch_size is not None else None
-            eff_batch_size = min(args.batch_size, phase6_cap) if phase6_cap is not None else args.batch_size
+            if stage.max_batch_size is not None:
+                phase_cap = args.phase6_batch_size if phase_idx == 7 else stage.max_batch_size
+                eff_batch_size = min(args.batch_size, phase_cap)
+            else:
+                eff_batch_size = args.batch_size
+
+            if phase_idx == total_phases and realcw_val_items is None:
+                logger.info(
+                    f"Building {args.val_realcw_samples}× Real-World On-Air CW validation clips "
+                    f"for Phase {total_phases}/{total_phases}..."
+                )
+                t_rcw = time.perf_counter()
+                realcw_val_items = build_realcw_validation_set(
+                    frontend, samples=args.val_realcw_samples, device=device, seed=2026
+                )
+                logger.info(f"Real-World CW validation suite ready ({len(realcw_val_items)} clips) in {time.perf_counter() - t_rcw:.2f}s.")
 
             if phase_idx == total_phases and long1k_val_items is None:
                 logger.info(f"Building 10× 1000-character streaming evaluation suite for Phase {total_phases}/{total_phases}...")
@@ -3306,15 +3718,19 @@ def run_training(
                 active_list = list(ALL_VAL_BUCKETS) if phase_idx == total_phases else [CHAPTER_BUCKETS[phase_idx - 1]]
                 active_names = ", ".join(active_list)
                 text_mode_desc = (
-                    "Leading 1-char + space with frequent single-char words"
-                    if stage.text_mode == "single_lead"
+                    "Real-World CW QSOs / Contests / Ragchew + Random + Single-Lead"
+                    if stage.text_mode == "real_cw"
                     else (
-                        "100% Arbitrary Random (0% ham bias)"
-                        if stage.text_mode == "pure_random"
+                        "Leading 1-char + space with frequent single-char words"
+                        if stage.text_mode == "single_lead"
                         else (
-                            "Mixed Ham + Single-Lead + Arbitrary Random across all 6 difficulty tiers"
-                            if stage.text_mode == "both"
-                            else "Mixed (random groups + callsigns + ham words)"
+                            "100% Arbitrary Random (0% ham bias)"
+                            if stage.text_mode == "pure_random"
+                            else (
+                                "Mixed Ham + Single-Lead + Arbitrary Random across all 6 difficulty tiers"
+                                if stage.text_mode == "both"
+                                else "Mixed (random groups + callsigns + ham words)"
+                            )
                         )
                     )
                 )
@@ -3333,6 +3749,7 @@ def run_training(
                         ("SNR Range", f"{stage.snr_range[0]:+.1f} to {stage.snr_range[1]:+.1f} dB"),
                         ("Noise Types", ", ".join(stage.noise_types)),
                         ("Speed Dev / Drift / FW", f"{stage.p_speed_dev:.0%} / {stage.p_drift:.0%} / {stage.p_farnsworth:.0%}"),
+                        ("Real-World CW Sim", f"{stage.p_real_cw:.0%} (human fists, SDR bandpass, AGC, QRM, birdies, 2-TX QSOs)"),
                         (
                             "Long Pauses / Dead Air",
                             f"Pause prob {stage.long_pause_prob:.0%} ({stage.long_pause_sec[0]:.1f}–{stage.long_pause_sec[1]:.1f}s -> '\\n') | "
@@ -3380,11 +3797,21 @@ def run_training(
                 num_steps=args.steps_per_epoch,
             )
 
+            phase_switched_mid_epoch = False
             for step_in_epoch in prefetcher.iter_steps():
                 if should_stop():
                     stopped_early = True
                     prefetcher.close()
                     break
+
+                req_phase = poll_phase_command()
+                if req_phase is not None:
+                    if apply_manual_phase_switch(req_phase):
+                        phase_switched_mid_epoch = True
+                        prefetcher.close()
+                        break
+                    else:
+                        emit({"type": "phase_sync", "phase_idx": current_phase})
 
                 batch = prefetcher.next_batch()
 
@@ -3510,6 +3937,18 @@ def run_training(
                 logger.info(f"Training stopped early — saved checkpoint -> '{args.checkpoint}'")
                 break
 
+            if phase_switched_mid_epoch:
+                total_audio_samples += int(window_audio_samples_t.item())
+                epoch -= 1
+                save_checkpoint(
+                    args.checkpoint, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
+                    model_cfg, fe_cfg, epoch, best_cer, best_val_loss, sched_steps,
+                    current_phase, mastery_streak, unlimited_mode, total_audio_samples,
+                )
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                continue
+
             # --- End-of-epoch validation ---
             # Chapters 1–7 evaluate ONLY the active chapter; Final Challenge (Phase 8) runs the full validation suite.
             emit({"type": "validating", "epoch": epoch})
@@ -3517,7 +3956,11 @@ def run_training(
             is_final_challenge = (phase_idx == total_phases)
             if is_final_challenge:
                 active_buckets: Tuple[str, ...] = ALL_VAL_BUCKETS
-                eval_items = (val_items + long1k_val_items) if long1k_val_items is not None else val_items
+                eval_items = list(val_items)
+                if realcw_val_items is not None:
+                    eval_items.extend(realcw_val_items)
+                if long1k_val_items is not None:
+                    eval_items.extend(long1k_val_items)
             else:
                 active_buckets = (CHAPTER_BUCKETS[phase_idx - 1],)
                 eval_items = [it for it in val_items if it["bucket"] in active_buckets]
@@ -3544,7 +3987,7 @@ def run_training(
                 if plateau_sched is not None and sched_steps >= warmup_steps:
                     plateau_sched.step(active_max_loss)
 
-            val_scope_lbl = "FINAL FULL VAL" if is_final_challenge else f"Active Val [{active_buckets[0]}]"
+            val_scope_lbl = "REAL-CW + FULL VAL" if is_final_challenge else f"Active Val [{active_buckets[0]}]"
             logger.info("─" * 80)
             logger.info(
                 f"EPOCH {epoch:03d} SUMMARY ({ep_dt:.1f}s train, {val_dt:.1f}s val) │ "
@@ -3552,7 +3995,7 @@ def run_training(
             )
             display_buckets = [
                 ("easy", "Easy"), ("single", "Single"), ("med", "Med"), ("hard", "Hard"),
-                ("dead", "Dead"), ("rand", "Rand"), ("stream", "Stream"), ("long", "Long100"), ("long1k", "Long1k"),
+                ("dead", "Dead"), ("rand", "Rand"), ("stream", "Stream"), ("realcw", "RealCW"), ("long", "Long100"), ("long1k", "Long1k"),
             ]
             cer_parts = [f"{lbl} {b_cer[k]:.2%}" for k, lbl in display_buckets if math.isfinite(b_cer[k])]
             loss_parts = [f"{lbl} {b_loss[k]:.4f}" for k, lbl in display_buckets if math.isfinite(b_loss[k])]
@@ -3572,10 +4015,11 @@ def run_training(
                     ref, pred, cer, loss_i, m = metrics["examples"][bucket_key]
                     snr_str = "clean" if m["snr_db"] is None else f"{m['snr_db']:+.1f}dB"
                     lp_str = f" | {m['num_long_pauses']}p" if m.get("num_long_pauses", 0) > 0 else ""
-                    len_str = f" | {len(ref)}ch" if bucket_key in ("stream", "long", "long1k") else ""
+                    len_str = f" | {len(ref)}ch" if bucket_key in ("stream", "realcw", "long", "long1k") else ""
+                    rcw_str = _format_realcw_meta_tags(m)
                     logger.info(
                         f"  [{bucket_key.upper():<6}] {m['wpm_target']:4.1f} WPM | {m['pitch_hz']:6.1f} Hz | "
-                        f"{m['noise_type']:<7} ({snr_str}{lp_str}{len_str}) | Loss={loss_i:.4f} | CER={cer:.1%}"
+                        f"{m['noise_type']:<7} ({snr_str}{lp_str}{len_str}{rcw_str}) | Loss={loss_i:.4f} | CER={cer:.1%}"
                     )
                     ref_inline = format_inline_text(ref)
                     pred_inline = format_inline_text(pred)
@@ -3623,7 +4067,7 @@ def run_training(
                 if current_phase < len(CURRICULUM_STAGES):
                     next_phase = current_phase + 1
                     extra_msg = (
-                        " Entering FINAL CHALLENGE (full validation across all tests)!"
+                        " Entering Phase 8: REAL-WORLD ON-AIR CW (RealCW + full validation suite)!"
                         if next_phase == total_phases
                         else f" Advancing to Phase {next_phase}/{total_phases}..."
                     )
@@ -3649,6 +4093,13 @@ def run_training(
                         f"  ★★★ FINAL CHALLENGE PASSED — ALL {total_phases} PHASES MASTERED "
                         f"(every validation test <= {args.mastery_loss:g} for {args.mastery_epochs} consecutive epochs)!"
                     )
+
+            req_phase = poll_phase_command()
+            if req_phase is not None:
+                if apply_manual_phase_switch(req_phase):
+                    mastered_all = False
+                else:
+                    emit({"type": "phase_sync", "phase_idx": current_phase})
 
             save_checkpoint(
                 args.checkpoint, model, optimizer, plateau_sched if unlimited_mode else onecycle_sched, scaler,
@@ -3686,12 +4137,13 @@ def run_training(
 def run_training_with_gui(args: argparse.Namespace, logger: logging.Logger) -> None:
     """Launches Tkinter dashboard on main thread and runs GPU training on a worker thread."""
     ev_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+    cmd_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
     stop_event = threading.Event()
 
-    gui = MorseTrainingGUI(ev_queue, stop_event)
+    gui = MorseTrainingGUI(ev_queue, stop_event, command_queue=cmd_queue)
     worker = threading.Thread(
         target=run_training,
-        args=(args, logger, ev_queue, stop_event),
+        args=(args, logger, ev_queue, stop_event, cmd_queue),
         daemon=True,
     )
     worker.start()
@@ -4385,7 +4837,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--val-samples", type=int, default=100, help="Fixed validation samples PER difficulty chapter (5 chapters × N; default: 100).")
     p.add_argument("--val-min-chars", type=int, default=50, help="Minimum characters per validation clip for Easy/Med/Hard/Dead/Rand buckets (default: 50).")
     p.add_argument("--val-max-chars", type=int, default=100, help="Maximum characters per validation clip for Easy/Med/Hard/Dead/Rand buckets (default: 100).")
-    p.add_argument("--val-long-samples", type=int, default=25, help="Fixed 100–500 char validation samples for Chapter 6 'stream' bucket (default: 25).")
+    p.add_argument("--val-long-samples", type=int, default=25, help="Fixed 100–500 char validation samples for Chapter 7 'stream' bucket (default: 25).")
+    p.add_argument("--val-realcw-samples", type=int, default=60, help="Fixed Real-World On-Air CW validation samples for Phase 8 'realcw' bucket (default: 60).")
     p.add_argument("--phase6-batch-size", type=int, default=4, help="Max batch size during final streaming phase / Phase 7 (100–500 char clips; default: 4).")
 
     p.add_argument(
@@ -4412,9 +4865,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=32, help="Batch size.")
     p.add_argument("--lr", type=float, default=2e-3, help="Peak learning rate.")
     p.add_argument("--num-workers", type=int, default=0, help="Unused (synthesis runs directly on GPU); kept for CLI compatibility.")
-    p.add_argument("--no-curriculum", dest="curriculum", action="store_false", help="Disable 8-phase curriculum (start directly on Phase 8 Final Challenge).")
+    p.add_argument("--no-curriculum", dest="curriculum", action="store_false", help="Disable 8-phase curriculum (start directly on Phase 8 Real-World On-Air CW).")
     p.set_defaults(curriculum=True)
-    p.add_argument("--start-phase", type=int, default=None, help="Override starting/resumed curriculum phase (1–8; 8 = Final Challenge with full validation).")
+    p.add_argument("--start-phase", type=int, default=None, help="Override starting/resumed curriculum phase (1–8; 8 = Real-World On-Air CW + full validation).")
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
 
     # Architecture options

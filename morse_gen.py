@@ -414,6 +414,387 @@ def _plan_clip_marks(
     return mark_spans, total_samples, clean_text, num_long_pauses, (round(min_wpm, 1), round(max_wpm, 1))
 
 
+# [PATCHED: REAL_WORLD_CW_SIM_V1]
+def _sample_real_cw_fist(rng: np.random.Generator) -> dict[str, Any]:
+    """Samples an authentic amateur-radio keying profile (paddle, weighted, straight key, or bug)."""
+    style = str(
+        rng.choice(
+            ["paddle_clean", "paddle_weighted", "straight_key", "bug"],
+            p=[0.25, 0.25, 0.35, 0.15],
+        )
+    )
+    if style == "paddle_clean":
+        dah_ratio = float(rng.uniform(2.85, 3.15))
+        weight = float(rng.uniform(0.90, 1.12))
+        char_gap = float(rng.uniform(2.5, 3.6))
+        word_gap = float(rng.uniform(4.8, 7.8))
+        dit_jit = float(rng.uniform(0.02, 0.06))
+        dah_jit = float(rng.uniform(0.02, 0.06))
+        gap_jit = float(rng.uniform(0.03, 0.07))
+        ar_rho = 0.25
+        rise_ms = float(rng.uniform(2.0, 7.0))
+        fall_ms = float(rng.uniform(2.0, 8.0))
+    elif style == "paddle_weighted":
+        dah_ratio = float(rng.uniform(2.55, 3.45))
+        weight = float(rng.uniform(0.72, 1.35))
+        char_gap = float(rng.uniform(2.3, 3.9))
+        word_gap = float(rng.uniform(4.5, 8.5))
+        dit_jit = float(rng.uniform(0.04, 0.09))
+        dah_jit = float(rng.uniform(0.04, 0.09))
+        gap_jit = float(rng.uniform(0.05, 0.10))
+        ar_rho = 0.30
+        rise_ms = float(rng.uniform(1.5, 8.0))
+        fall_ms = float(rng.uniform(1.5, 9.0))
+    elif style == "straight_key":
+        dah_ratio = float(rng.uniform(2.20, 3.90))
+        weight = float(rng.uniform(0.78, 1.30))
+        char_gap = float(rng.uniform(2.1, 4.3))
+        word_gap = float(rng.uniform(4.5, 9.0))
+        dit_jit = float(rng.uniform(0.12, 0.24))
+        dah_jit = float(rng.uniform(0.14, 0.26))
+        gap_jit = float(rng.uniform(0.12, 0.24))
+        ar_rho = 0.45
+        rise_ms = float(rng.uniform(1.5, 9.0))
+        fall_ms = float(rng.uniform(1.5, 10.0))
+    else:  # semi-automatic "bug" (fast mechanical dits, manual dahs)
+        dah_ratio = float(rng.uniform(3.10, 4.60))
+        weight = float(rng.uniform(0.75, 1.28))
+        char_gap = float(rng.uniform(2.3, 4.1))
+        word_gap = float(rng.uniform(4.8, 8.5))
+        dit_jit = float(rng.uniform(0.03, 0.07))
+        dah_jit = float(rng.uniform(0.13, 0.24))
+        gap_jit = float(rng.uniform(0.10, 0.20))
+        ar_rho = 0.35
+        rise_ms = float(rng.uniform(1.5, 6.5))
+        fall_ms = float(rng.uniform(1.5, 8.0))
+
+    has_overshoot = bool(rng.random() < 0.30)
+    has_chirp = bool(rng.random() < 0.22)
+    return {
+        "style": style,
+        "dah_ratio": dah_ratio,
+        "weight": weight,
+        "intra_gap": max(0.55, 2.0 - weight),
+        "char_gap": char_gap,
+        "word_gap": word_gap,
+        "dit_jit": dit_jit,
+        "dah_jit": dah_jit,
+        "gap_jit": gap_jit,
+        "ar_rho": ar_rho,
+        "rise_ms": rise_ms,
+        "fall_ms": fall_ms,
+        "overshoot_amp": float(rng.uniform(0.10, 0.35)) if has_overshoot else 0.0,
+        "overshoot_tau_ms": float(rng.uniform(3.0, 9.0)),
+        "chirp_hz": float(rng.choice([-1.0, 1.0]) * rng.uniform(10.0, 35.0)) if has_chirp else 0.0,
+        "chirp_tau_ms": float(rng.uniform(10.0, 25.0)),
+    }
+
+
+def _plan_real_cw_marks(
+    text: str,
+    sample_rate: int,
+    wpm: float,
+    pitch: float,
+    farnsworth: bool,
+    long_pause_prob: float,
+    long_pause_sec: Union[float, Tuple[float, float]],
+    long_pause_token: str,
+    pad_sec: Union[float, Tuple[float, float]],
+    empty_duration_sec: Union[float, Tuple[float, float]],
+    rng: np.random.Generator,
+) -> tuple[list[tuple[Any, ...]], list[tuple[int, int, float]], int, str, int, tuple[float, float], dict[str, Any]]:
+    """
+    Plans marks for a realistic on-air CW clip, supporting straight-key/bug/weighted
+    fists, asymmetric rise/fall edges, ALC overshoot, key-down chirp, and optional
+    2-station QSO handovers across '\\n' turn boundaries.
+    """
+    raw = text.upper()
+    words: list[str] = []
+    seps: list[str] = []
+    cur_chars: list[str] = []
+    pending_sep: Optional[str] = None
+
+    for ch in raw:
+        if ch == long_pause_token:
+            if cur_chars:
+                words.append("".join(cur_chars))
+                cur_chars.clear()
+                pending_sep = long_pause_token
+            elif words:
+                pending_sep = long_pause_token
+        elif ch.isspace():
+            if cur_chars:
+                words.append("".join(cur_chars))
+                cur_chars.clear()
+                if pending_sep != long_pause_token:
+                    pending_sep = " "
+        elif ch in MORSE_CODE:
+            if not cur_chars and words:
+                seps.append(pending_sep if pending_sep is not None else " ")
+                pending_sep = None
+            cur_chars.append(ch)
+    if cur_chars:
+        words.append("".join(cur_chars))
+
+    fist0 = _sample_real_cw_fist(rng)
+    if not words:
+        dur_sec = _sample_range(empty_duration_sec, rng)
+        total_samples = max(int(0.1 * sample_rate), int(round(dur_sec * sample_rate)))
+        rcw_info = {
+            "fist": "dead_air",
+            "two_station": False,
+            "pitch_jump_hz": 0.0,
+        }
+        return [], [(0, total_samples, 0.0)], total_samples, "", 0, (round(float(wpm), 1), round(float(wpm), 1)), rcw_info
+
+    # Build event stream while tagging turn boundaries
+    # Event tuple: (kind, val_or_dits, is_mark, is_abs_sec, station_idx)
+    out_parts: list[str] = []
+    events: list[tuple[str, float, bool, bool, int]] = []
+    num_long_pauses = 0
+    has_explicit_lp = any(s == long_pause_token for s in seps)
+    two_station = bool((has_explicit_lp or long_pause_prob > 0.0) and len(words) >= 4 and rng.random() < 0.40)
+
+    fist1 = _sample_real_cw_fist(rng) if two_station else fist0
+    wpm1 = float(np.clip(wpm * rng.uniform(0.80, 1.22), 8.0, 40.0)) if two_station else float(wpm)
+    if two_station:
+        sign = float(rng.choice([-1.0, 1.0]))
+        raw_jump = sign * float(rng.uniform(18.0, 115.0))
+        p1 = float(np.clip(pitch + raw_jump, 290.0, 1210.0))
+        pitch_jump_hz = p1 - float(pitch)
+        gain1 = float(10.0 ** (rng.uniform(-10.0, 5.0) / 20.0))
+        # Normalize so louder station is 1.0 and softer is <= 1.0 (at least 0.28)
+        g_max = max(1.0, gain1)
+        st_gains = (1.0 / g_max, max(0.28, gain1 / g_max))
+    else:
+        pitch_jump_hz = 0.0
+        st_gains = (1.0, 1.0)
+
+    st_fists = (fist0, fist1)
+    st_wpms = (float(wpm), wpm1)
+    st_pitch_offs = (0.0, pitch_jump_hz)
+    fw_mults = (
+        float(rng.uniform(1.4, 2.3)) if farnsworth else 1.0,
+        float(rng.uniform(1.4, 2.3)) if (farnsworth and rng.random() < 0.6) else 1.0,
+    )
+
+    cur_st = 0
+    actually_switched = False
+    for w_idx, word in enumerate(words):
+        out_parts.append(word)
+        f_cur = st_fists[cur_st]
+        fw_cur = fw_mults[cur_st]
+        for c_idx, ch in enumerate(word):
+            pattern = MORSE_CODE[ch]
+            for e_idx, sym in enumerate(pattern):
+                if sym == ".":
+                    events.append(("dit", 1.0 * f_cur["weight"], True, False, cur_st))
+                else:
+                    events.append(("dah", f_cur["dah_ratio"] * f_cur["weight"], True, False, cur_st))
+                if e_idx < len(pattern) - 1:
+                    events.append(("intra", f_cur["intra_gap"], False, False, cur_st))
+            if c_idx < len(word) - 1:
+                c_gap = f_cur["char_gap"] * fw_cur
+                if f_cur["style"] == "straight_key" and rng.random() < 0.05:
+                    # Slight mid-word operator hesitation (stays well below word gap)
+                    c_gap = min(c_gap * float(rng.uniform(1.12, 1.25)), f_cur["word_gap"] * 0.78)
+                events.append(("char", c_gap, False, False, cur_st))
+
+        if w_idx < len(words) - 1:
+            sep = seps[w_idx]
+            is_lp = (sep == long_pause_token) or (
+                long_pause_prob > 0.0 and rng.random() < long_pause_prob
+            )
+            if is_lp:
+                out_parts.append(long_pause_token)
+                events.append(("lp", _sample_range(long_pause_sec, rng), False, True, cur_st))
+                num_long_pauses += 1
+                if two_station:
+                    cur_st = 1 - cur_st
+                    actually_switched = True
+            else:
+                out_parts.append(" ")
+                events.append(("word", f_cur["word_gap"] * fw_cur, False, False, cur_st))
+
+    clean_text = "".join(out_parts)
+    n_events = len(events)
+    min_elem_samples = max(4, int(0.008 * sample_rate))
+
+    # Slow tempo wobble per clip + AR(1) correlated human rhythm jitter
+    drift_slope = float(rng.uniform(-0.14, 0.14))
+    t_ev = np.linspace(-0.5, 0.5, n_events, dtype=np.float64) if n_events > 1 else np.zeros(1)
+    ar_state = 0.0
+
+    lead_pad = max(0, int(round(_sample_range(pad_sec, rng) * sample_rate)))
+    trail_pad = max(0, int(round(_sample_range(pad_sec, rng) * sample_rate)))
+
+    pos = lead_pad
+    mark_spans: list[tuple[Any, ...]] = []
+    pitch_segments: list[tuple[int, int, float]] = []
+    seg_start = 0
+    seg_pitch_off = 0.0
+    min_wpm = float("inf")
+    max_wpm = 0.0
+
+    for idx, (kind, val, is_mark, is_abs_sec, st_i) in enumerate(events):
+        f_cur = st_fists[st_i]
+        base_dit = 1.2 / max(st_wpms[st_i], 1.0)
+        p_off = st_pitch_offs[st_i]
+        if p_off != seg_pitch_off:
+            if pos > seg_start:
+                pitch_segments.append((seg_start, pos, seg_pitch_off))
+            seg_start = pos
+            seg_pitch_off = p_off
+
+        if is_abs_sec:
+            n_samp = max(min_elem_samples, int(round(val * sample_rate)))
+        else:
+            rho = f_cur["ar_rho"]
+            jit_sd = f_cur["dit_jit"] if kind == "dit" else (f_cur["dah_jit"] if kind == "dah" else f_cur["gap_jit"])
+            innov = float(rng.uniform(-jit_sd, jit_sd))
+            ar_state = rho * ar_state + (1.0 - rho) * innov
+            slow_sc = 1.0 + drift_slope * float(t_ev[idx])
+            sc = float(np.clip(slow_sc * (1.0 + ar_state + 0.5 * innov), 0.68, 1.42))
+            dur_sec = base_dit * val * sc
+            n_samp = max(min_elem_samples, int(round(dur_sec * sample_rate)))
+            eff_wpm = 1.2 / (base_dit * sc)
+            if eff_wpm < min_wpm:
+                min_wpm = eff_wpm
+            if eff_wpm > max_wpm:
+                max_wpm = eff_wpm
+
+        if is_mark:
+            rise_samp = max(1, int(round(f_cur["rise_ms"] * sample_rate / 1000.0)))
+            fall_samp = max(1, int(round(f_cur["fall_ms"] * sample_rate / 1000.0)))
+            ov_tau = max(1.0, f_cur["overshoot_tau_ms"] * sample_rate / 1000.0)
+            ch_tau = max(1.0, f_cur["chirp_tau_ms"] * sample_rate / 1000.0)
+            mark_spans.append(
+                (
+                    pos,
+                    n_samp,
+                    rise_samp,
+                    fall_samp,
+                    f_cur["overshoot_amp"],
+                    ov_tau,
+                    f_cur["chirp_hz"],
+                    ch_tau,
+                    st_gains[st_i],
+                )
+            )
+        pos += n_samp
+
+    total_samples = max(1, pos + trail_pad)
+    if total_samples > seg_start:
+        pitch_segments.append((seg_start, total_samples, seg_pitch_off))
+    if not math.isfinite(min_wpm):
+        min_wpm = max_wpm = float(wpm)
+
+    rcw_info = {
+        "fist": fist0["style"],
+        "two_station": actually_switched,
+        "pitch_jump_hz": round(pitch_jump_hz, 1) if actually_switched else 0.0,
+    }
+    return mark_spans, pitch_segments, total_samples, clean_text, num_long_pauses, (round(min_wpm, 1), round(max_wpm, 1)), rcw_info
+
+
+def _build_qrm_interferer_envelope(
+    length: int, sample_rate: int, rng: np.random.Generator
+) -> np.ndarray:
+    """Synthesizes a random competing Morse station envelope covering part or all of a clip."""
+    env = np.zeros(length, dtype=np.float32)
+    wpm = float(rng.uniform(12.0, 34.0))
+    dit = 1.2 / wpm
+    # Interferer can start/stop mid-clip like real QRM
+    start_frac = float(rng.uniform(0.0, 0.35)) if rng.random() < 0.5 else 0.0
+    end_frac = float(rng.uniform(0.60, 1.0)) if rng.random() < 0.5 else 1.0
+    pos = int(start_frac * length)
+    end_pos = max(pos + 1, int(end_frac * length))
+    ramp_len_max = max(2, int(sample_rate * 0.004))
+
+    keys = list(MORSE_CODE.values())
+    while pos < end_pos:
+        pat = keys[int(rng.integers(0, len(keys)))]
+        for e_i, sym in enumerate(pat):
+            dur_s = dit * (3.0 if sym == "-" else 1.0) * float(rng.uniform(0.90, 1.12))
+            n_s = max(4, int(round(dur_s * sample_rate)))
+            seg_end = min(end_pos, pos + n_s)
+            m_len = seg_end - pos
+            if m_len > 0:
+                env[pos:seg_end] = 1.0
+                r_l = min(ramp_len_max, m_len // 4)
+                if r_l > 0:
+                    rise = _get_raised_cosine_ramp(r_l)
+                    env[pos : pos + r_l] = rise
+                    env[seg_end - r_l : seg_end] = rise[::-1]
+            pos = seg_end
+            if pos >= end_pos:
+                break
+            if e_i < len(pat) - 1:
+                pos += max(4, int(round(dit * sample_rate)))
+        gap_dits = 7.0 if rng.random() < 0.22 else 3.0
+        pos += max(4, int(round(dit * gap_dits * sample_rate)))
+    return env
+
+
+def _apply_gpu_agc_pumping(
+    audio_sub: torch.Tensor,
+    active_rms_sub: torch.Tensor,
+    sample_rate: int,
+    tau_rel_sec: torch.Tensor,
+    pump_db: torch.Tensor,
+    valid_f_sub: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Exact fast-attack, slow-release HF receiver AGC pumping on GPU.
+    Uses chunked cummax on an 8 ms peak envelope so gain drops immediately on key-down
+    and releases exponentially during key-up gaps (lifting the noise floor authentically).
+    """
+    N, T = audio_sub.shape
+    dev = audio_sub.device
+    stride = max(1, int(round(0.008 * sample_rate)))  # 8 ms resolution
+    pad_t = (stride - (T % stride)) % stride
+    a_abs = audio_sub.abs()
+    if pad_t > 0:
+        a_abs = torch.nn.functional.pad(a_abs, (0, pad_t))
+    env_fast = torch.nn.functional.max_pool1d(a_abs.unsqueeze(1), kernel_size=stride, stride=stride).squeeze(1)
+    T_env = env_fast.size(1)
+
+    dt_env = float(stride) / float(sample_rate)
+    alpha = torch.exp(-dt_env / tau_rel_sec.clamp(min=0.05))  # (N,)
+
+    blk = 64  # ~0.51 s per block -> alpha^(-64) stays small (no float32 overflow)
+    j = torch.arange(blk, device=dev, dtype=torch.float32).unsqueeze(0)  # (1, blk)
+    alpha_2d = alpha.unsqueeze(1)  # (N, 1)
+    alpha_pow = torch.pow(alpha_2d, j)           # (N, blk)
+    alpha_inv = torch.pow(alpha_2d, -j)          # (N, blk)
+    alpha_shift = alpha_pow * alpha_2d           # (N, blk)
+
+    agc_env = torch.empty_like(env_fast)
+    prev_y = torch.zeros((N,), device=dev, dtype=torch.float32)
+
+    for s in range(0, T_env, blk):
+        e = min(T_env, s + blk)
+        L = e - s
+        x_blk = env_fast[:, s:e]
+        ap = alpha_pow[:, :L]
+        ai = alpha_inv[:, :L]
+        ash = alpha_shift[:, :L]
+        local_y = ap * torch.cummax(x_blk * ai, dim=1).values
+        blk_y = torch.maximum(local_y, prev_y.unsqueeze(1) * ash)
+        agc_env[:, s:e] = blk_y
+        prev_y = blk_y[:, -1]
+
+    env_full = torch.nn.functional.interpolate(
+        agc_env.unsqueeze(1), size=T, mode="linear", align_corners=False
+    ).squeeze(1)
+
+    ref_lvl = active_rms_sub.unsqueeze(1).clamp(min=1e-4)
+    norm_env = env_full / ref_lvl
+    knee = torch.pow(10.0, -pump_db.unsqueeze(1) / 20.0)
+    gain = (knee + 1.0) / (knee + norm_env)
+    return audio_sub * gain * valid_f_sub
+
+
 @torch.no_grad()
 def generate_morse_batch(
     texts: Sequence[str],
@@ -433,9 +814,11 @@ def generate_morse_batch(
     seed: Optional[int] = None,
     device: Union[str, torch.device] = "cpu",
     return_meta: bool = False,
+    real_cw: Optional[Sequence[bool]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str], Optional[list[dict[str, Any]]]]:
     """
-    Batched GPU/CPU Morse audio synthesizer matching `generate_morse_sample` acoustics.
+    Batched GPU/CPU Morse audio synthesizer matching `generate_morse_sample` acoustics,
+    plus an optional physics-based Real-World On-Air CW simulation mode (`real_cw`).
     Returns (audio_batch [B, T], lengths [B], clean_texts, metas_or_None).
     """
     B = len(texts)
@@ -450,6 +833,8 @@ def generate_morse_batch(
     speed_devs = list(speed_deviations) if speed_deviations is not None else [False] * B
     drift_flags = list(drifts) if drifts is not None else [False] * B
     fw_flags = list(farnsworth) if farnsworth is not None else [False] * B
+    rcw_flags = [bool(x) for x in real_cw] if real_cw is not None else [False] * B
+    any_rcw = any(rcw_flags)
     nt_list = list(noise_types)
     snr_list = list(noise_intensities)
 
@@ -458,27 +843,50 @@ def generate_morse_batch(
             raise ValueError(f"noise_type must be one of {NOISE_TYPES}, got {nt!r}")
 
     # 1. Plan timing spans on CPU and fill a single contiguous (B, max_len) envelope buffer
-    all_spans: list[list[tuple[int, int]]] = []
+    all_spans: list[list[tuple[Any, ...]]] = []
+    all_pitch_segs: list[list[tuple[int, int, float]]] = []
+    rcw_infos: list[dict[str, Any]] = []
     lengths_list: list[int] = []
     clean_texts: list[str] = []
     num_lps: list[int] = []
     wpm_ranges: list[tuple[float, float]] = []
 
     for i in range(B):
-        spans, total_samp, clean_txt, n_lp, wpm_rng = _plan_clip_marks(
-            text=texts[i],
-            sample_rate=sample_rate,
-            wpm=float(speeds[i]),
-            speed_deviation=bool(speed_devs[i]),
-            farnsworth=bool(fw_flags[i]),
-            long_pause_prob=float(long_pause_prob),
-            long_pause_sec=long_pause_sec,
-            long_pause_token=long_pause_token,
-            pad_sec=pad_sec,
-            empty_duration_sec=empty_duration_sec,
-            rng=rng,
-        )
-        all_spans.append(spans)
+        if rcw_flags[i]:
+            spans, p_segs, total_samp, clean_txt, n_lp, wpm_rng, rcw_info = _plan_real_cw_marks(
+                text=texts[i],
+                sample_rate=sample_rate,
+                wpm=float(speeds[i]),
+                pitch=float(pitches[i]),
+                farnsworth=bool(fw_flags[i]),
+                long_pause_prob=float(long_pause_prob),
+                long_pause_sec=long_pause_sec,
+                long_pause_token=long_pause_token,
+                pad_sec=pad_sec,
+                empty_duration_sec=empty_duration_sec,
+                rng=rng,
+            )
+            all_spans.append(spans)
+            all_pitch_segs.append(p_segs)
+            rcw_infos.append(rcw_info)
+        else:
+            spans, total_samp, clean_txt, n_lp, wpm_rng = _plan_clip_marks(
+                text=texts[i],
+                sample_rate=sample_rate,
+                wpm=float(speeds[i]),
+                speed_deviation=bool(speed_devs[i]),
+                farnsworth=bool(fw_flags[i]),
+                long_pause_prob=float(long_pause_prob),
+                long_pause_sec=long_pause_sec,
+                long_pause_token=long_pause_token,
+                pad_sec=pad_sec,
+                empty_duration_sec=empty_duration_sec,
+                rng=rng,
+            )
+            all_spans.append(spans)
+            all_pitch_segs.append([])
+            rcw_infos.append({})
+
         lengths_list.append(total_samp)
         clean_texts.append(clean_txt)
         num_lps.append(n_lp)
@@ -491,17 +899,51 @@ def generate_morse_batch(
     else:
         env_cpu = None
         env_np = np.zeros((B, max_len), dtype=np.float32)
+
+    freq_off_cpu = None
+    freq_off_np: Optional[np.ndarray] = None
+    if any_rcw:
+        if dev.type == "cuda":
+            freq_off_cpu = torch.zeros((B, max_len), dtype=torch.float32, pin_memory=True)
+            freq_off_np = freq_off_cpu.numpy()
+        else:
+            freq_off_np = np.zeros((B, max_len), dtype=np.float32)
+
     ramp_max = int(sample_rate * 5.0 / 1000.0)
 
     for i, spans in enumerate(all_spans):
         row = env_np[i]
-        for pos, n_samp in spans:
-            row[pos : pos + n_samp] = 1.0
-            ramp_len = min(ramp_max, n_samp // 4)
-            if ramp_len > 0:
-                rise = _get_raised_cosine_ramp(ramp_len)
-                row[pos : pos + ramp_len] = rise
-                row[pos + n_samp - ramp_len : pos + n_samp] = rise[::-1]
+        if rcw_flags[i]:
+            assert freq_off_np is not None
+            f_row = freq_off_np[i]
+            for s0, s1, p_off in all_pitch_segs[i]:
+                if p_off != 0.0:
+                    f_row[s0:s1] = p_off
+            for (pos, n_samp, rise_samp, fall_samp, ov_amp, ov_tau, ch_hz, ch_tau, gain) in spans:
+                seg = np.full(n_samp, gain, dtype=np.float32)
+                r_len = min(rise_samp, n_samp // 3)
+                f_len = min(fall_samp, n_samp // 3)
+                if r_len > 0:
+                    seg[:r_len] *= _get_raised_cosine_ramp(r_len)
+                if f_len > 0:
+                    seg[-f_len:] *= _get_raised_cosine_ramp(f_len)[::-1]
+                if ov_amp > 0.0 and n_samp > r_len + 2:
+                    ov_len = min(n_samp - r_len, max(4, int(3.5 * ov_tau)))
+                    k = np.arange(ov_len, dtype=np.float32)
+                    seg[r_len : r_len + ov_len] *= (1.0 + ov_amp * np.exp(-k / max(1.0, ov_tau)))
+                row[pos : pos + n_samp] = seg
+                if ch_hz != 0.0:
+                    c_len = min(n_samp, max(4, int(4.0 * ch_tau)))
+                    k = np.arange(c_len, dtype=np.float32)
+                    f_row[pos : pos + c_len] += ch_hz * np.exp(-k / max(1.0, ch_tau))
+        else:
+            for pos, n_samp in spans:
+                row[pos : pos + n_samp] = 1.0
+                ramp_len = min(ramp_max, n_samp // 4)
+                if ramp_len > 0:
+                    rise = _get_raised_cosine_ramp(ramp_len)
+                    row[pos : pos + ramp_len] = rise
+                    row[pos + n_samp - ramp_len : pos + n_samp] = rise[::-1]
 
     env = env_cpu.to(dev, non_blocking=True) if env_cpu is not None else torch.from_numpy(env_np).to(dev)
     lengths = torch.tensor(lengths_list, dtype=torch.long, device=dev)
@@ -519,7 +961,7 @@ def generate_morse_batch(
     start_phases = torch.rand((B,), device=dev, dtype=torch.float64, generator=t_gen) * (2.0 * math.pi)
     t_sec_64 = t_idx.to(torch.float64).unsqueeze(0) / float(sample_rate)
 
-    any_drift = any(drift_flags)
+    any_drift = any(drift_flags) or any_rcw
     freq_t: Optional[torch.Tensor] = None
     if any_drift:
         drift_mask = torch.tensor(drift_flags, dtype=torch.bool, device=dev).unsqueeze(1)
@@ -535,19 +977,45 @@ def generate_morse_batch(
             pitches_t.unsqueeze(1)
             + lin_drift.unsqueeze(1) * (t_norm - 0.5)
             + wob_hz.unsqueeze(1) * torch.sin(2.0 * math.pi * wob_rate.unsqueeze(1) * t_sec_64 + wob_phase.unsqueeze(1))
-        ).clamp(100.0, sample_rate * 0.45)
-
+        )
         freq_t = torch.where(drift_mask, drifted_freq, pitches_t.unsqueeze(1).expand(B, max_len))
+
+        if any_rcw:
+            assert freq_off_np is not None
+            freq_off_t = (
+                freq_off_cpu.to(dev, non_blocking=True)
+                if freq_off_cpu is not None
+                else torch.from_numpy(freq_off_np).to(dev)
+            ).to(torch.float64)
+            freq_t = freq_t + freq_off_t
+
+            # Subtle polar/auroral FM shimmer on ~18% of real-CW rows
+            flut_flags = [rcw_flags[i] and bool(rng.random() < 0.18) for i in range(B)]
+            if any(flut_flags):
+                flut_mask = torch.tensor(flut_flags, dtype=torch.bool, device=dev).unsqueeze(1)
+                fm_hz = 3.0 + 6.0 * torch.rand((B, 1), device=dev, dtype=torch.float64, generator=t_gen)
+                fm_rate = 5.0 + 13.0 * torch.rand((B, 1), device=dev, dtype=torch.float64, generator=t_gen)
+                fm_ph = torch.rand((B, 1), device=dev, dtype=torch.float64, generator=t_gen) * (2.0 * math.pi)
+                freq_t = torch.where(
+                    flut_mask,
+                    freq_t + fm_hz * torch.sin(2.0 * math.pi * fm_rate * t_sec_64 + fm_ph),
+                    freq_t,
+                )
+        else:
+            flut_flags = [False] * B
+
+        freq_t = freq_t.clamp(100.0, sample_rate * 0.45)
         phase = start_phases.unsqueeze(1) + (2.0 * math.pi / float(sample_rate)) * torch.cumsum(freq_t, dim=1)
         if not return_meta:
             freq_t = None
     else:
+        flut_flags = [False] * B
         phase = start_phases.unsqueeze(1) + 2.0 * math.pi * pitches_t.unsqueeze(1) * t_sec_64
 
     clean_signal = env * torch.sin(phase).to(torch.float32)
 
     # Measure active tone RMS before QSB fading so SNR calibration matches generate_morse_sample
-    active_mask = (env > 0.5) & valid_mask
+    active_mask = (env > 0.25) & valid_mask
     active_count = active_mask.sum(dim=1)
     active_sq = (clean_signal.square() * active_mask.to(torch.float32)).sum(dim=1)
     active_rms = torch.where(
@@ -557,18 +1025,105 @@ def generate_morse_batch(
     )
 
     audio = clean_signal
+    t_sec_32 = t_sec_64.to(torch.float32)
 
-    # 3. QSB fading on GPU
-    qsb_flags = [nt in ("qsb", "mixed") for nt in nt_list]
+    # 3. QSB fading + real-CW deep QSB / flutter / multipath micro-echo on GPU
+    qsb_flags = [
+        (nt_list[i] in ("qsb", "mixed")) or (rcw_flags[i] and bool(rng.random() < 0.60))
+        for i in range(B)
+    ]
     if any(qsb_flags):
-        t_sec_32 = t_sec_64.to(torch.float32)
-        f1 = 0.12 + 0.23 * torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen)
-        f2 = 0.30 + 0.45 * torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen)
+        f1 = 0.08 + 0.27 * torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen)
+        f2 = 0.25 + 0.50 * torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen)
         p1 = torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen) * (2.0 * math.pi)
         p2 = torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen) * (2.0 * math.pi)
-        fade = (0.58 + 0.28 * torch.sin(2.0 * math.pi * f1 * t_sec_32 + p1) + 0.14 * torch.sin(2.0 * math.pi * f2 * t_sec_32 + p2)).clamp(0.12, 1.0)
+        fade = 0.58 + 0.28 * torch.sin(2.0 * math.pi * f1 * t_sec_32 + p1) + 0.14 * torch.sin(2.0 * math.pi * f2 * t_sec_32 + p2)
+        fade = fade.clamp(0.10, 1.0)
         qsb_mask = torch.tensor(qsb_flags, dtype=torch.bool, device=dev).unsqueeze(1)
         audio = torch.where(qsb_mask, audio * fade, audio)
+
+    if any_rcw:
+        # Polar AM flutter on rows selected for flutter
+        if any(flut_flags):
+            flut_mask = torch.tensor(flut_flags, dtype=torch.bool, device=dev).unsqueeze(1)
+            am_rate = 5.0 + 13.0 * torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen)
+            am_depth = 0.15 + 0.30 * torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen)
+            am_ph = torch.rand((B, 1), device=dev, dtype=torch.float32, generator=t_gen) * (2.0 * math.pi)
+            am_mod = 1.0 - am_depth * 0.5 * (1.0 - torch.sin(2.0 * math.pi * am_rate * t_sec_32 + am_ph))
+            audio = torch.where(flut_mask, audio * am_mod, audio)
+
+        # Short ionospheric multipath micro-echo (~22% of real-CW rows)
+        for i in range(B):
+            if rcw_flags[i] and len(clean_texts[i]) > 0 and rng.random() < 0.22:
+                d_samp = int(rng.uniform(0.0015, 0.0075) * sample_rate)
+                if 0 < d_samp < lengths_list[i]:
+                    g_echo = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.12, 0.35))
+                    audio[i, d_samp : lengths_list[i]] = (
+                        audio[i, d_samp : lengths_list[i]] + g_echo * audio[i, : lengths_list[i] - d_samp]
+                    )
+
+        # Off-pitch QRM CW interferers (~45% of non-dead-air real-CW) & unmodulated birdie (~22%)
+        qrm_rows: list[tuple[int, float, float]] = []
+        birdie_rows: list[tuple[int, float, float]] = []
+        for i in range(B):
+            if not rcw_flags[i]:
+                continue
+            rcw_infos[i]["qrm"] = False
+            rcw_infos[i]["birdie"] = False
+            p_base = float(pitches[i])
+            p_alt = p_base + float(rcw_infos[i].get("pitch_jump_hz", 0.0))
+
+            if len(clean_texts[i]) > 0 and rng.random() < 0.45:
+                n_qrm = 2 if rng.random() < 0.25 else 1
+                for _ in range(n_qrm):
+                    for _try in range(8):
+                        cand_f = float(rng.uniform(270.0, 1230.0))
+                        if abs(cand_f - p_base) >= 95.0 and abs(cand_f - p_alt) >= 75.0:
+                            rel_db = float(rng.uniform(-16.0, -5.0))
+                            qrm_rows.append((i, cand_f, rel_db))
+                            rcw_infos[i]["qrm"] = True
+                            break
+
+            if rng.random() < 0.22:
+                for _try in range(8):
+                    cand_b = float(rng.uniform(265.0, 1235.0))
+                    if abs(cand_b - p_base) >= 65.0 and abs(cand_b - p_alt) >= 60.0:
+                        rel_db = float(rng.uniform(-24.0, -10.0))
+                        birdie_rows.append((i, cand_b, rel_db))
+                        rcw_infos[i]["birdie"] = True
+                        break
+
+        if qrm_rows:
+            q_env_np = np.zeros((len(qrm_rows), max_len), dtype=np.float32)
+            for qi, (row_i, _qf, _rdb) in enumerate(qrm_rows):
+                L_i = lengths_list[row_i]
+                q_env_np[qi, :L_i] = _build_qrm_interferer_envelope(L_i, sample_rate, rng)
+            q_env = torch.from_numpy(q_env_np).to(dev)
+            q_freqs = torch.tensor([f for _, f, _ in qrm_rows], dtype=torch.float32, device=dev).unsqueeze(1)
+            q_ph = torch.rand((len(qrm_rows), 1), device=dev, dtype=torch.float32, generator=t_gen) * (2.0 * math.pi)
+            q_sig = q_env * torch.sin(2.0 * math.pi * q_freqs * t_sec_32 + q_ph)
+            for qi, (row_i, _qf, rdb) in enumerate(qrm_rows):
+                amp = active_rms[row_i] * (10.0 ** (rdb / 20.0)) / 0.70710678
+                audio[row_i] = audio[row_i] + amp * q_sig[qi] * valid_f[row_i]
+
+        if birdie_rows:
+            b_freqs = torch.tensor([f for _, f, _ in birdie_rows], dtype=torch.float32, device=dev).unsqueeze(1)
+            b_ph = torch.rand((len(birdie_rows), 1), device=dev, dtype=torch.float32, generator=t_gen) * (2.0 * math.pi)
+            b_sig = torch.sin(2.0 * math.pi * b_freqs * t_sec_32 + b_ph)
+            for bi, (row_i, _bf, rdb) in enumerate(birdie_rows):
+                amp = active_rms[row_i] * (10.0 ** (rdb / 20.0)) / 0.70710678
+                audio[row_i] = audio[row_i] + amp * b_sig[bi] * valid_f[row_i]
+
+        # Subtle mains hum harmonics (250–600 Hz range inside spectrogram) on ~20% of real-CW
+        for i in range(B):
+            if rcw_flags[i] and rng.random() < 0.20:
+                base_h = 50.0 if rng.random() < 0.5 else 60.0
+                hum_amp = active_rms[i] * (10.0 ** (float(rng.uniform(-32.0, -18.0)) / 20.0))
+                h_sum = torch.zeros((max_len,), device=dev, dtype=torch.float32)
+                for mult in (5, 6, 7):
+                    ph_h = float(rng.uniform(0.0, 2.0 * math.pi))
+                    h_sum = h_sum + (1.0 / mult) * torch.sin(2.0 * math.pi * (base_h * mult) * t_sec_32[0] + ph_h)
+                audio[i] = audio[i] + hum_amp * h_sum * valid_f[i]
 
     # 4. Calibrated additive noise (white, pink, brown, crackle, qsb, mixed) on GPU
     has_noise_list = [nt != "none" and snr_list[i] is not None for i, nt in enumerate(nt_list)]
@@ -580,8 +1135,6 @@ def generate_morse_batch(
             rms = torch.sqrt(x_c.square().sum(dim=1, keepdim=True) / valid_counts.unsqueeze(1)).clamp(min=1e-8)
             return x_c / rms
 
-        # Base white noise & colored noise via power-of-2 batched FFT
-        # (prevents cuFFT plan cache from leaking VRAM on arbitrary sequence lengths)
         alphas = [
             1.0 if nt in ("pink", "mixed") else (2.0 if nt == "brown" else 0.0)
             for nt in nt_list
@@ -609,7 +1162,6 @@ def generate_morse_batch(
 
         unit_noise = _normalize_valid_rms(base_noise)
 
-        # Crackle pops (for "crackle" and "mixed") — compute only for crackle/mixed rows
         crk_rows = [
             i for i in range(B) if has_noise_list[i] and nt_list[i] in ("crackle", "mixed")
         ]
@@ -685,6 +1237,90 @@ def generate_morse_batch(
         noise_rms = active_rms / torch.pow(10.0, snr_vals / 20.0)
         audio = torch.where(has_noise_mask, audio + noise_rms.unsqueeze(1) * unit_noise, audio)
 
+    # 4b. Real-World SDR Receiver DSP Stage (Bandpass Filter + AGC Pumping + Soft Overdrive)
+    if any_rcw and max_len > 1:
+        # (a) Receiver CW / SSB Bandpass Filter (~72% of real-CW rows)
+        bp_rows: list[tuple[int, float, float, float, float, float, float]] = []
+        for i in range(B):
+            if not rcw_flags[i]:
+                continue
+            rcw_infos[i]["bw_hz"] = 0
+            if rng.random() < 0.72:
+                p_base = float(pitches[i])
+                p_jump = float(rcw_infos[i].get("pitch_jump_hz", 0.0))
+                p_mid = p_base + 0.5 * p_jump
+                if rng.random() < 0.55:
+                    # Narrow/medium CW filter centered near target pitch (wide enough for 2-station QSOs)
+                    min_bw = max(220.0, 2.0 * abs(p_jump) + 220.0)
+                    bw = float(rng.uniform(min_bw, max(min_bw + 80.0, 880.0)))
+                    center = float(np.clip(p_mid + rng.uniform(-45.0, 45.0), 260.0, 1240.0))
+                    f_lo = max(120.0, center - 0.5 * bw)
+                    f_hi = min(sample_rate * 0.48, center + 0.5 * bw)
+                    trans = float(rng.uniform(35.0, 95.0))
+                    rcw_infos[i]["bw_hz"] = int(round(bw))
+                else:
+                    # Wide SSB passband with realistic low-cut edge inside 250-380 Hz
+                    f_lo = float(rng.uniform(210.0, min(370.0, max(220.0, min(p_base, p_base + p_jump) - 60.0))))
+                    f_hi = float(rng.uniform(1800.0, 2800.0))
+                    trans = float(rng.uniform(45.0, 110.0))
+                    rcw_infos[i]["bw_hz"] = int(round(f_hi - f_lo))
+                stop_floor = float(10.0 ** (-rng.uniform(26.0, 48.0) / 20.0))
+                ripple = float(rng.uniform(0.06, 0.18)) if rng.random() < 0.40 else 0.0
+                bp_rows.append((i, f_lo, f_hi, trans, stop_floor, ripple, float(rng.uniform(2.0, 6.0))))
+
+        if bp_rows:
+            if dev.type == "cuda" and torch.backends.cuda.cufft_plan_cache.max_size > 32:
+                torch.backends.cuda.cufft_plan_cache.max_size = 32
+            bp_idx = torch.tensor([r[0] for r in bp_rows], dtype=torch.long, device=dev)
+            n_fft = 1 << (max_len - 1).bit_length()
+            freqs = torch.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate), device=dev)  # (F,)
+            masks = torch.empty((len(bp_rows), freqs.numel()), device=dev, dtype=torch.float32)
+            for bi, (_ri, f_lo, f_hi, trans, s_floor, rip, rip_cyc) in enumerate(bp_rows):
+                m = torch.zeros_like(freqs)
+                m[(freqs >= f_lo) & (freqs <= f_hi)] = 1.0
+                up = (freqs >= f_lo - trans) & (freqs < f_lo)
+                m[up] = 0.5 * (1.0 - torch.cos(math.pi * (freqs[up] - (f_lo - trans)) / max(1.0, trans)))
+                dn = (freqs > f_hi) & (freqs <= f_hi + trans)
+                m[dn] = 0.5 * (1.0 + torch.cos(math.pi * (freqs[dn] - f_hi) / max(1.0, trans)))
+                if rip > 0.0:
+                    m = m * (1.0 + rip * torch.sin(2.0 * math.pi * rip_cyc * freqs / 1000.0))
+                masks[bi] = (m * (1.0 - s_floor) + s_floor).clamp(0.0, 1.35)
+
+            sub_pad = torch.nn.functional.pad(audio[bp_idx] * valid_f[bp_idx], (0, n_fft - max_len))
+            filt = torch.fft.irfft(torch.fft.rfft(sub_pad, dim=1) * masks, n=n_fft, dim=1)[:, :max_len]
+            audio[bp_idx] = filt * valid_f[bp_idx]
+
+        # (b) Receiver AGC Pumping (~70% of real-CW rows)
+        agc_rows: list[int] = []
+        agc_taus: list[float] = []
+        agc_pumps: list[float] = []
+        for i in range(B):
+            if not rcw_flags[i]:
+                continue
+            use_agc = bool(rng.random() < 0.70)
+            rcw_infos[i]["agc"] = use_agc
+            if use_agc:
+                agc_rows.append(i)
+                agc_taus.append(float(rng.uniform(0.14, 0.55)))
+                agc_pumps.append(float(rng.uniform(4.0, 16.0)))
+        if agc_rows:
+            agc_idx = torch.tensor(agc_rows, dtype=torch.long, device=dev)
+            audio[agc_idx] = _apply_gpu_agc_pumping(
+                audio_sub=audio[agc_idx],
+                active_rms_sub=active_rms[agc_idx],
+                sample_rate=sample_rate,
+                tau_rel_sec=torch.tensor(agc_taus, dtype=torch.float32, device=dev),
+                pump_db=torch.tensor(agc_pumps, dtype=torch.float32, device=dev),
+                valid_f_sub=valid_f[agc_idx],
+            )
+
+        # (c) Mild audio soft-clipping / overdrive (~25% of real-CW rows -> realistic 2f/3f harmonics)
+        for i in range(B):
+            if rcw_flags[i] and rng.random() < 0.25:
+                pk = audio[i, : lengths_list[i]].abs().max().clamp(min=1e-6)
+                drive = float(rng.uniform(1.4, 3.0))
+                audio[i] = (torch.tanh(drive * (audio[i] / pk)) / math.tanh(drive)) * pk * valid_f[i]
+
     # 5. Exact per-clip 99.5th-percentile normalization ignoring padding
     q_idx = ((lengths - 1).to(torch.float32) * 0.995).round().long().clamp(min=0)
     max_d = max((L - 1) - int(round((L - 1) * 0.995)) for L in lengths_list)
@@ -707,30 +1343,32 @@ def generate_morse_batch(
         freq_cpu = freq_t.cpu().numpy() if freq_t is not None else None
         for i in range(B):
             L_i = lengths_list[i]
-            if freq_cpu is not None and drift_flags[i]:
+            if freq_cpu is not None and (drift_flags[i] or rcw_flags[i]):
                 f_slice = freq_cpu[i, :L_i]
                 f_range = (round(float(f_slice.min()), 1), round(float(f_slice.max()), 1))
             else:
                 p_val = round(float(pitches[i]), 1)
                 f_range = (p_val, p_val)
-            metas.append(
-                {
-                    "text": clean_texts[i],
-                    "sample_rate": sample_rate,
-                    "duration_sec": round(L_i / float(sample_rate), 3),
-                    "pitch_hz": round(float(pitches[i]), 1),
-                    "freq_range_hz": f_range,
-                    "wpm_target": round(float(speeds[i]), 1),
-                    "wpm_range": wpm_ranges[i],
-                    "snr_db": None if not has_noise_list[i] else float(snr_list[i]),
-                    "noise_type": nt_list[i],
-                    "speed_deviation": bool(speed_devs[i]),
-                    "drift": bool(drift_flags[i]),
-                    "farnsworth": bool(fw_flags[i]),
-                    "num_long_pauses": num_lps[i],
-                    "is_dead_air": len(clean_texts[i]) == 0,
-                }
-            )
+            m_dict: dict[str, Any] = {
+                "text": clean_texts[i],
+                "sample_rate": sample_rate,
+                "duration_sec": round(L_i / float(sample_rate), 3),
+                "pitch_hz": round(float(pitches[i]), 1),
+                "freq_range_hz": f_range,
+                "wpm_target": round(float(speeds[i]), 1),
+                "wpm_range": wpm_ranges[i],
+                "snr_db": None if not has_noise_list[i] else float(snr_list[i]),
+                "noise_type": nt_list[i],
+                "speed_deviation": bool(speed_devs[i]),
+                "drift": bool(drift_flags[i]),
+                "farnsworth": bool(fw_flags[i]),
+                "num_long_pauses": num_lps[i],
+                "is_dead_air": len(clean_texts[i]) == 0,
+                "real_cw": bool(rcw_flags[i]),
+            }
+            if rcw_flags[i]:
+                m_dict.update(rcw_infos[i])
+            metas.append(m_dict)
 
     return audio, lengths, clean_texts, metas
 
