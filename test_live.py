@@ -216,6 +216,24 @@ class LiveDecoderTests(unittest.TestCase):
         pitches = [p[1] for kind, p in events if kind == "frequency"]
         self.assertGreater(max(pitches) - min(pitches), 5)
 
+    def test_first_letters_use_the_right_speed(self):
+        # Two dots and a dash fit several speeds until more marks arrive.
+        audio = weighted_signal("IU2CD DE S53HD", speed=17, hz=1430, weight=0.2, seed=4)
+        self.assertEqual([r.text for r in self.decoder.transcribe(audio)], ["IU2CD DE S53HD"])
+
+    def test_deep_fades_keep_dashes_whole(self):
+        # The level swings by 20 dB, sometimes within a single dash.
+        text = "CQ CQ DE DK7RS DK7RS K"
+        clean = weighted_signal(text, speed=20, hz=930, weight=0, seed=8)
+        t = np.arange(len(clean)) / 8000
+        for rate in (0.7, 1.1, 1.6):
+            with self.subTest(rate=rate):
+                fade = 10 ** (-0.5 * (1 - np.cos(2 * np.pi * rate * t)))
+                noise = np.random.default_rng(2).normal(0, 0.004, len(clean))
+                audio = (clean * fade + noise).astype(np.float32)
+                rows = self.decoder.transcribe(audio)
+                self.assertEqual("".join(r.text for r in rows).replace(" ", ""), text.replace(" ", ""))
+
     def test_fast_repeated_dots_do_not_open_sideband_rows(self):
         audio, _ = generate_morse_sample(
             "HI 73 CQ 55", pitch=1447, speed=75, speed_deviation=True, drift=True,
@@ -274,6 +292,24 @@ class LiveDecoderTests(unittest.TestCase):
         noise = np.random.default_rng(7).normal(0, 0.05, 16000).astype(np.float32)
         events = self.decode(np.pad(noise, (8000, 8000)))
         self.assertEqual({kind for kind, _ in events}, {"level"})
+
+    def test_volume_does_not_change_text(self):
+        text = "CQ CQ DE DK7RS K"
+        clean = weighted_signal(text, speed=22, hz=1430, weight=0, seed=4)
+        audio = clean + np.random.default_rng(3).normal(0, 0.05, len(clean))
+        for gain in (1, 0.03, 0.003):
+            with self.subTest(gain=gain):
+                # Round as a 16-bit sound card does.
+                recorded = (np.round(0.7 * gain * audio * 32768) / 32768).astype(np.float32)
+                self.assertEqual([r.text for r in self.decoder.transcribe(recorded)], [text])
+
+    def test_very_quiet_noise_does_not_open_channels(self):
+        rng = np.random.default_rng(7)
+        for level in (0.3, 1, 3, 30):
+            with self.subTest(level=level):
+                noise = np.round(rng.normal(0, level, 80000)) / 32768
+                events = self.decode(noise.astype(np.float32))
+                self.assertEqual({kind for kind, _ in events}, {"level"})
 
     def test_weak_tone_in_two_overlapping_windows_does_not_open_row(self):
         caller, _ = generate_morse_sample("CQ K", pitch=645, speed=23, seed=6,
