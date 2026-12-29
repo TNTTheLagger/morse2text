@@ -52,6 +52,7 @@ def _sdpa_cudnn_context(is_cuda: bool):
         return _sdpa_kernel(_CUDNN_FIRST_BACKENDS, set_priority=True)
     return contextlib.nullcontext()
 
+from cw_text import tidy_spacing
 from morse_gen import MORSE_CODE, generate_morse_batch
 from live_dsp import (MAX_CHANNELS, PEAK_SPACING_HZ, Carrier, KeyingTracker, LiveSettings,
                       find_carriers)
@@ -4126,7 +4127,8 @@ def decode_multichannel_wav(args, logger):
     if not results:
         logger.info("No Morse text decoded.")
     for row in results:
-        logger.info("%4d Hz  %3s WPM  %2d dB   %s", row.hz, row.wpm or "–", row.contrast_db, row.text)
+        logger.info("%4d Hz  %3s WPM  %2d dB   %s", row.hz, row.wpm or "–", row.contrast_db,
+                    tidy_spacing(row.text))
 
 
 # ===========================================================================

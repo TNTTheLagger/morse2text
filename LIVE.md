@@ -70,10 +70,17 @@ closer pairs work, especially at moderate speeds. Tones less than 27 Hz
 apart share a detection region. Deep fades, very unequal levels, overlapping
 keying and irregular letter or word spaces can still cause errors.
 
+Many operators pause as long inside words as between them. The live window and
+`--multichannel` therefore adjust spaces afterwards, using common abbreviations,
+callsign patterns and signal reports (`cw_text.py`). For example, `D M3 SWD`
+becomes `DM3SWD` and `CQDE` becomes `CQ DE`. This never changes a decoded
+character. Spacing in the last few words of a live row can shift as more text
+arrives. The benchmark measures the decoder without this step.
+
 ## Check the decoder
 
 ```sh
-python -m unittest -v test_live test_gui
+python -m unittest -v test_live test_gui test_text
 python benchmark_live.py
 ```
 

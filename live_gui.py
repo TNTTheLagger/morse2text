@@ -24,6 +24,7 @@ from tkinter import filedialog, font as tkfont, ttk
 
 import numpy as np
 
+from cw_text import tidy_spacing
 from live_dsp import MAX_CHANNELS, LiveSettings
 
 DEFAULT_CHECKPOINT = Path(__file__).with_name("morse_128x16V2.pt")
@@ -189,6 +190,7 @@ class Station:
     wpm: float | None = None
     contrast: float = 0.0
     text: str = ""
+    shown: str = ""
     speeds: list[float] = field(default_factory=list)
     active: bool = True
 
@@ -473,7 +475,11 @@ class Receiver:
                 self.stations[key].speeds.append(wpm)
         elif kind == "text":
             key, text = value
-            self.stations[key].text += text
+            station = self.stations[key]
+            station.text += text
+            # Spacing of the last few words can still change as more arrives.
+            tail = station.text[-200:]
+            station.shown = tidy_spacing(tail if len(tail) < 200 else tail.partition(" ")[2])
         elif kind == "inactive":
             self.finish(value)
         elif kind == "stage":
@@ -523,7 +529,7 @@ class Receiver:
         if station is None:
             return
         station.active = False
-        text = " ".join(station.text.split())
+        text = tidy_spacing(station.text)
         if not text:
             if self.slots[station.slot] is station:
                 self.slots[station.slot] = None
@@ -670,7 +676,7 @@ class Receiver:
                                 font=self.small, fill=MUTED, tags="live")
         x = left + 126
         columns = max(10, int((right - x - 12) / self.copy.measure("0")))
-        lines = textwrap.wrap(" ".join(station.text[-400:].split()), columns)
+        lines = textwrap.wrap(station.shown, columns)
         self.canvas.create_text(x, middle, text="\n".join(lines[-2:]), anchor="w",
                                 font=self.copy, fill=ink, tags="live")
 
