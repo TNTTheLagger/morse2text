@@ -9,6 +9,9 @@ import numpy as np
 PEAK_SPACING_HZ = 27
 CLOSE_PAIR_HZ = 63
 MAX_CHANNELS = 6
+# Quietest tone to decode (-80 dBFS), well above 16-bit rounding noise. All other
+# levels are relative, so a low recording volume doesn't change the text.
+QUIET = 1e-4
 
 
 @dataclass
@@ -151,7 +154,7 @@ def find_carriers(samples: np.ndarray, rate: int) -> list[Carrier]:
     df = rate / (2 * size)
     hz = np.arange(len(level)) * df
     band = (hz >= 150 - df / 2) & (hz <= min(3400, rate / 2 - 100) + df / 2)
-    threshold = max(0.0015, 0.04 * level[band].max(), 2 * np.median(level[band]))
+    threshold = max(QUIET, 0.04 * level[band].max(), 2 * np.median(level[band]))
     peaks = np.flatnonzero(band & (level > threshold)
                            & (level >= np.roll(level, 1)) & (level > np.roll(level, -1)))
     carriers = []
@@ -490,7 +493,7 @@ class KeyingTracker:
         # noise estimate keeps short quiet tails from opening the gate.
         self.peak = max(0.75 * self.peak, np.quantile(amplitude[first:], 0.95))
         self.noise = max(0.9 * self.noise, carrier.noise)
-        peak = max(self.peak, 0.001)
+        peak = max(self.peak, QUIET)
         noise = self.noise * np.sqrt(128 / width_ms)
         # Let the threshold follow fades over +/-70 ms, but limit how far
         # it may fall when only receiver noise remains.
@@ -514,7 +517,7 @@ class KeyingTracker:
         width_ms = float(np.clip(480 / (self.wpm or 24), 18, 26))
         amplitude = np.abs(_baseband(samples, carrier.hz, self.rate, self.step, width_ms))
         noise = self.noise * np.sqrt(128 / width_ms)
-        low = max(2.2 * noise, 0.03 * self.peak, 1e-4)
+        low = max(2.2 * noise, 0.03 * self.peak, 0.07 * QUIET)
         keyed = track_keying(amplitude, noise, low, max(1.3 * self.peak, 1.2 * low))
         edges = np.flatnonzero(np.diff(np.r_[False, keyed, False])).reshape(-1, 2)
         # Marks cut off by the ends of the window can look weak.

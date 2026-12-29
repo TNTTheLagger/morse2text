@@ -293,6 +293,24 @@ class LiveDecoderTests(unittest.TestCase):
         events = self.decode(np.pad(noise, (8000, 8000)))
         self.assertEqual({kind for kind, _ in events}, {"level"})
 
+    def test_volume_does_not_change_text(self):
+        text = "CQ CQ DE DK7RS K"
+        clean = weighted_signal(text, speed=22, hz=1430, weight=0, seed=4)
+        audio = clean + np.random.default_rng(3).normal(0, 0.05, len(clean))
+        for gain in (1, 0.03, 0.003):
+            with self.subTest(gain=gain):
+                # Round as a 16-bit sound card does.
+                recorded = (np.round(0.7 * gain * audio * 32768) / 32768).astype(np.float32)
+                self.assertEqual([r.text for r in self.decoder.transcribe(recorded)], [text])
+
+    def test_very_quiet_noise_does_not_open_channels(self):
+        rng = np.random.default_rng(7)
+        for level in (0.3, 1, 3, 30):
+            with self.subTest(level=level):
+                noise = np.round(rng.normal(0, level, 80000)) / 32768
+                events = self.decode(noise.astype(np.float32))
+                self.assertEqual({kind for kind, _ in events}, {"level"})
+
     def test_weak_tone_in_two_overlapping_windows_does_not_open_row(self):
         caller, _ = generate_morse_sample("CQ K", pitch=645, speed=23, seed=6,
                                           noise_type="none")

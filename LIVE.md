@@ -70,6 +70,10 @@ closer pairs work, especially at moderate speeds. Tones less than 27 Hz
 apart share a detection region. Deep fades, very unequal levels, overlapping
 keying and irregular letter or word spaces can still cause errors.
 
+Volume and pitch don't affect the text: each station is converted to a clean tone
+at a fixed level and pitch before the model hears it. Tones down to about
+-80 dBFS are decoded. Clipping and lost audio can still cause errors.
+
 The first letters wait up to about one extra second, until there are enough marks
 to estimate the speed. When a signal fades, the receiver also follows its level
 and on/off state together, so a dash that sinks partway through stays one dash.
