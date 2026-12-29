@@ -51,6 +51,19 @@ class SpectrumTests(unittest.TestCase):
                         self.assertAlmostEqual(length, expected, delta=0.025)
 
 
+    def test_block_size_does_not_matter(self):
+        # Live capture can deliver blocks shorter than the analysis window.
+        audio = np.random.default_rng(3).normal(0, 0.1, 4000).astype(np.float32)
+        expected = live_gui.Spectrum(8000, 402).feed(audio)
+        self.assertGreater(expected.shape[1], 30)
+        for size in (1, 90, 400, 511, 513):
+            with self.subTest(size=size):
+                spectrum = live_gui.Spectrum(8000, 402)
+                image = np.concatenate([spectrum.feed(audio[i:i + size])
+                                        for i in range(0, len(audio), size)], axis=1)
+                np.testing.assert_array_equal(image, expected)
+
+
 class ReceiverTests(unittest.TestCase):
     def setUp(self):
         try:

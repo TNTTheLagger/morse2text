@@ -143,10 +143,10 @@ class Spectrum:
         """Return new columns, shaped (height, count), as 0-255 brightness."""
         self.pending = np.concatenate((self.pending, block))
         count = max(0, (len(self.pending) - self.long) // self.hop)
-        frames = np.lib.stride_tricks.sliding_window_view(self.pending, self.long)[::self.hop][:count]
         columns = np.zeros((count, len(self.grid)), dtype=np.uint8)
         if not count:
-            return columns.T
+            return columns.T  # Wait until there is a full window of audio.
+        frames = np.lib.stride_tricks.sliding_window_view(self.pending, self.long)[::self.hop][:count]
         # A long window gives a sharp pitch but smears dots together. A short
         # one does the opposite. A tone is present only where both see it.
         narrow = self._magnitude(frames, self.long)
