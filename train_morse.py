@@ -3746,6 +3746,152 @@ def resample_audio_fft(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.nd
     return np.concatenate(chunks)
 
 
+def detect_cw_stations(
+    audio: np.ndarray,
+    sr: int,
+    f_min: float = 150.0,
+    f_max: float = 3600.0,
+    min_sep_hz: float = 80.0,
+    max_peaks: int = 8,
+) -> List[Tuple[float, float]]:
+    """Scans a WAV recording for strong CW carrier peaks (returns [(freq_hz, db_above_floor), ...])."""
+    n_fft = 1024 if sr >= 12000 else 512
+    hop = n_fft // 4
+    if len(audio) < n_fft:
+        return []
+    win = np.hanning(n_fft).astype(np.float32)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+    valid_f = (freqs >= f_min) & (freqs <= min(f_max, sr * 0.48))
+    f_sub = freqs[valid_f]
+    if len(f_sub) == 0:
+        return []
+
+    n_frames = (len(audio) - n_fft) // hop + 1
+    step_frames = max(1, int(10.0 * sr / hop))
+    peak_spec = np.zeros(len(f_sub), dtype=np.float32)
+    for s0 in range(0, n_frames, step_frames):
+        s1 = min(n_frames, s0 + step_frames)
+        idx = np.arange(s0, s1) * hop
+        frames = np.stack([audio[i : i + n_fft] * win for i in idx], axis=0)
+        mag = np.abs(np.fft.rfft(frames, axis=1))[:, valid_f]
+        peak_spec = np.maximum(peak_spec, np.percentile(mag, 98, axis=0))
+
+    floor = float(np.median(peak_spec)) + 1e-8
+    order = np.argsort(peak_spec)[::-1]
+    peaks: List[Tuple[float, float]] = []
+    for i in order:
+        f_hz = float(f_sub[i])
+        db = float(20.0 * np.log10(float(peak_spec[i]) / floor))
+        if all(abs(f_hz - pf) >= min_sep_hz for pf, _ in peaks):
+            peaks.append((f_hz, db))
+        if len(peaks) >= max_peaks:
+            break
+    return peaks
+
+
+def tune_and_shift_audio(
+    audio: np.ndarray,
+    sr: int,
+    tune_hz: float,
+    target_pitch: float = 700.0,
+    bw_hz: float = 250.0,
+) -> np.ndarray:
+    """
+    SSB-shifts a CW station at `tune_hz` cleanly to `target_pitch` (default 700 Hz,
+    dead-center of the model's 250–1250 Hz window) using 50%-overlapped analytic FFT.
+    When `bw_hz > 0`, isolates the station with a smooth raised-cosine CW filter and
+    backfills the stopband inside [240, 1260] Hz with matched-level white noise so
+    the frontend's median/std normalization sees a uniform noise floor matching training.
+    """
+    n = len(audio)
+    if n == 0:
+        return audio
+
+    block = 1 << 17  # 131,072 samples (~10.9s at 12 kHz)
+    if n <= block:
+        block = 1 << max(10, (n - 1).bit_length())
+    hop = block // 2
+    win = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(block, dtype=np.float64) / block)
+    freqs = np.fft.rfftfreq(block, d=1.0 / sr)
+    n_rfft = len(freqs)
+    delta_f = float(target_pitch) - float(tune_hz)
+
+    def smooth_bandpass(f: np.ndarray, lo: float, hi: float, trans: float = 40.0) -> np.ndarray:
+        m = np.zeros_like(f)
+        m[(f >= lo) & (f <= hi)] = 1.0
+        if trans > 0.0:
+            up = (f >= lo - trans) & (f < lo)
+            m[up] = 0.5 * (1.0 - np.cos(np.pi * (f[up] - (lo - trans)) / trans))
+            dn = (f > hi) & (f <= hi + trans)
+            m[dn] = 0.5 * (1.0 + np.cos(np.pi * (f[dn] - hi) / trans))
+        return m
+
+    if bw_hz > 0.0:
+        half_bw = max(40.0, float(bw_hz) * 0.5)
+        trans = min(40.0, half_bw * 0.4)
+        mask_in = smooth_bandpass(
+            freqs,
+            max(20.0, float(tune_hz) - half_bw),
+            min(sr * 0.49, float(tune_hz) + half_bw),
+            trans=trans,
+        )
+    else:
+        f_lo_in = max(20.0, float(tune_hz) - (float(target_pitch) - 240.0))
+        f_hi_in = min(sr * 0.49, float(tune_hz) + (1260.0 - float(target_pitch)))
+        mask_in = smooth_bandpass(freqs, f_lo_in, f_hi_in, trans=30.0)
+
+    pad_left = hop
+    padded = np.pad(audio.astype(np.float64), (pad_left, block), mode="constant")
+    out = np.zeros_like(padded)
+    t_blk = np.arange(block, dtype=np.float64) / float(sr)
+    noise_densities: List[float] = []
+
+    for start in range(0, n + pad_left, hop):
+        seg = padded[start : start + block]
+        if len(seg) < block:
+            seg = np.pad(seg, (0, block - len(seg)))
+        rspec = np.fft.rfft(seg * win)
+        if bw_hz > 0.0:
+            in_pb = mask_in > 0.5
+            if np.any(in_pb):
+                noise_densities.append(float(np.percentile(np.abs(rspec[in_pb]), 35)))
+        rspec_filt = rspec * mask_in
+
+        full_spec = np.zeros(block, dtype=np.complex128)
+        full_spec[1 : n_rfft - 1] = 2.0 * rspec_filt[1 : n_rfft - 1]
+        full_spec[0] = rspec_filt[0]
+        if block % 2 == 0:
+            full_spec[n_rfft - 1] = rspec_filt[n_rfft - 1]
+
+        analytic = np.fft.ifft(full_spec)
+        t_abs = (start / float(sr)) + t_blk
+        shifted = np.real(analytic * np.exp(1j * 2.0 * np.pi * delta_f * t_abs))
+        out[start : start + block] += shifted
+
+    result = out[pad_left : pad_left + n]
+
+    if bw_hz > 0.0 and noise_densities:
+        # 35th percentile of Rayleigh(s) is s * sqrt(-2*ln(0.65)) = 0.9282 * s
+        med_p35 = float(np.median(noise_densities))
+        w_energy = float(np.sum(win ** 2))
+        sigma_noise = med_p35 / max(1e-8, 0.9282 * np.sqrt(w_energy / 2.0))
+        if sigma_noise > 1e-7:
+            rng = np.random.default_rng(12345)
+            half_bw = max(40.0, float(bw_hz) * 0.5)
+            trans = min(40.0, half_bw * 0.4)
+            wide_m = smooth_bandpass(freqs, 240.0, 1260.0, trans=30.0)
+            narrow_m = smooth_bandpass(freqs, float(target_pitch) - half_bw, float(target_pitch) + half_bw, trans=trans)
+            fill_m = np.clip(wide_m - narrow_m, 0.0, 1.0)
+            noise_out = np.zeros_like(padded)
+            for start in range(0, n + pad_left, hop):
+                w_noise = rng.standard_normal(block) * sigma_noise * win
+                nspec = np.fft.rfft(w_noise) * fill_m
+                noise_out[start : start + block] += np.fft.irfft(nspec, n=block)
+            result = result + noise_out[pad_left : pad_left + n]
+
+    return result.astype(np.float32)
+
+
 @torch.no_grad()
 def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
     if not os.path.exists(args.decode_wav):
@@ -3769,6 +3915,25 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
 
     t_load0 = time.perf_counter()
     audio, wav_info = load_wav_mono_float32(args.decode_wav)
+    detected_peaks: List[Tuple[float, float]] = []
+    tune_hz = args.tune_hz
+    if args.auto_tune and tune_hz is None:
+        detected_peaks = detect_cw_stations(audio, wav_info["orig_sr"])
+        if detected_peaks:
+            tune_hz = detected_peaks[0][0]
+
+    tune_note = "off (raw passband 250–1250 Hz)"
+    if tune_hz is not None:
+        bw_desc = f"CW filter {args.bw_hz:.0f} Hz" if args.bw_hz > 0 else "wide 1000 Hz shift"
+        audio = tune_and_shift_audio(
+            audio,
+            sr=wav_info["orig_sr"],
+            tune_hz=float(tune_hz),
+            target_pitch=float(args.target_pitch),
+            bw_hz=float(args.bw_hz),
+        )
+        tune_note = f"{tune_hz:.1f} Hz -> {args.target_pitch:.1f} Hz ({bw_desc})"
+
     resampled_note = "no"
     if wav_info["orig_sr"] != fe_cfg.sample_rate:
         audio = resample_audio_fft(audio, wav_info["orig_sr"], fe_cfg.sample_rate)
@@ -3779,22 +3944,34 @@ def decode_wav_file(args: argparse.Namespace, logger: logging.Logger) -> str:
     if peak > 1e-6:
         audio = np.clip(audio * (0.85 / peak), -1.0, 1.0).astype(np.float32)
 
+    if args.save_tuned:
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(args.save_tuned, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(fe_cfg.sample_rate)
+            wf.writeframes(pcm.tobytes())
+
     chunk_mel = model_cfg.chunk_size * 2
     chunk_samples = chunk_mel * fe_cfg.hop_length
     overlap_samples = fe_cfg.n_fft - fe_cfg.hop_length
     chunk_audio_ms = chunk_mel * fe_cfg.hop_ms
 
     log_banner(logger, "STREAMING MORSE WAV DECODER")
-    log_kv_table(
-        logger,
-        [
-            ("Input WAV", args.decode_wav),
-            ("WAV Format", f"{wav_info['channels']}ch | {wav_info['bit_depth']}-bit PCM | {wav_info['orig_sr']} Hz | {wav_info['duration_sec']:.2f}s"),
-            ("Resampled", f"{resampled_note} (loaded in {load_ms:.1f} ms)"),
-            ("Checkpoint", f"{args.checkpoint} (epoch {ckpt.get('epoch', '?')}, vocab {len(ckpt_vocab)}, val CER {ckpt.get('best_cer', float('nan')):.2%})"),
-            ("Device", f"{device} | Chunk={chunk_mel} frames ({chunk_audio_ms:.0f} ms audio/step)"),
-        ],
-    )
+    kv_rows: List[Tuple[str, Any]] = [
+        ("Input WAV", args.decode_wav),
+        ("WAV Format", f"{wav_info['channels']}ch | {wav_info['bit_depth']}-bit PCM | {wav_info['orig_sr']} Hz | {wav_info['duration_sec']:.2f}s"),
+        ("CW Tuner", tune_note),
+        ("Resampled", f"{resampled_note} (loaded in {load_ms:.1f} ms)"),
+        ("Checkpoint", f"{args.checkpoint} (epoch {ckpt.get('epoch', '?')}, vocab {len(ckpt_vocab)}, val CER {ckpt.get('best_cer', float('nan')):.2%})"),
+        ("Device", f"{device} | Chunk={chunk_mel} frames ({chunk_audio_ms:.0f} ms audio/step)"),
+    ]
+    if detected_peaks:
+        top_str = ", ".join(f"{f:.0f}Hz ({db:+.0f}dB)" for f, db in detected_peaks[:5])
+        kv_rows.append(("Detected Peaks", top_str))
+    if args.save_tuned:
+        kv_rows.append(("Saved Tuned WAV", args.save_tuned))
+    log_kv_table(logger, kv_rows)
 
     state = model.init_state()
     decoder = StreamingCTCDecoder(id_to_char=ckpt_id_to_char)
@@ -3981,6 +4158,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--left-chunks", type=int, default=16, help="Past chunks retained in KV cache.")
     p.add_argument("--dropout", type=float, default=0.1, help="Dropout rate.")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True) for training steps.")
+
+    # Real-world SDR CW tuner options (used with --decode-wav)
+    p.add_argument("--tune-hz", type=float, default=None, help="Shift a CW station at this frequency (Hz) to --target-pitch before decoding.")
+    p.add_argument("--auto-tune", action="store_true", help="Auto-detect the strongest CW carrier peak in the WAV and shift it to --target-pitch.")
+    p.add_argument("--target-pitch", type=float, default=700.0, help="Target pitch (Hz) after CW tuning (default: 700 Hz, center of 250–1250 Hz window).")
+    p.add_argument("--bw-hz", type=float, default=250.0, help="CW filter bandwidth (Hz) around --tune-hz (0 = wide 1000 Hz shift; default: 250 Hz).")
+    p.add_argument("--save-tuned", type=str, default=None, help="Optional path to save the tuned/filtered 8 kHz WAV for listening.")
 
     # Logging options
     p.add_argument("--log-every", type=int, default=25, help="Log training metrics every N steps.")
