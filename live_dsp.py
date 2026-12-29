@@ -287,6 +287,52 @@ def pair_keying(samples, hz, other_hz, rate, step):
     return first, second
 
 
+# Level tracker settings. Costs are in units of log likelihood.
+LEVEL_DB = 1.5
+FADE_COST = 1.0  # Per level step, 4 ms apart.
+SWITCH_COST = 2.0  # Per key press or release.
+LEVEL_SPREAD = 0.05  # Ripple within a mark, relative to its level.
+SAMPLE_WEIGHT = 1.2
+# Limit the penalty of one sample. Otherwise the ramp at the edge of a mark
+# looks more like a very fast fade than like a key being released.
+SAMPLE_LIMIT = 3.0
+# Prefer the simple threshold unless tracking is clearly more regular.
+TRACK_MARGIN = 0.01
+# Marks this much weaker than the strongest one, as a ratio, indicate fading.
+FADED = 0.7
+
+
+def track_keying(amplitude, noise, low, high):
+    """Decide when a fading tone is on, following its level at the same time.
+
+    A state is on or off, combined with the current strength of the sender.
+    The strength drifts gradually, during gaps too, so a mark that sinks by
+    10 dB halfway through is still one mark and the noise after it is not.
+    """
+    y = amplitude[::2, None]
+    # Every other sample is enough and halves the work.
+    levels = low * 10 ** (np.arange(0, max(1, 20 * np.log10(high / low)) + LEVEL_DB, LEVEL_DB) / 20)
+    # Edges and level errors scale with the tone. Receiver noise doesn't.
+    variance = noise ** 2 / 2 + (LEVEL_SPREAD * levels) ** 2
+    on = (y - levels) ** 2 / (2 * variance)
+    off = y ** 2 / (2 * variance)
+    cost = np.minimum(np.stack((off, on), axis=1) * SAMPLE_WEIGHT, SAMPLE_LIMIT)  # Time, state, level.
+    # Run forward and backward together, then add both views of each moment.
+    both = np.stack((cost, cost[::-1]), axis=1)
+    total = np.empty_like(both)
+    best = np.zeros(both.shape[1:])
+    for i, now in enumerate(both):
+        best = np.minimum(best, best[:, ::-1] + SWITCH_COST)
+        moved = best.copy()
+        np.minimum(moved[..., 1:], best[..., :-1] + FADE_COST, out=moved[..., 1:])
+        np.minimum(moved[..., :-1], best[..., 1:] + FADE_COST, out=moved[..., :-1])
+        best = moved + now
+        best -= best.min(axis=(1, 2), keepdims=True)
+        total[i] = best
+    margin = (total[:, 0] + total[::-1, 1] - cost).min(axis=2)
+    return np.repeat(margin[:, 1] < margin[:, 0], 2)[:len(amplitude)]
+
+
 # Candidate dot lengths from 100 down to 6 WPM. A run can be a dot, dash,
 # intra-character gap, character gap or word gap. Fit all five jointly to
 # avoid interpreting repeated dashes as slow dots.
@@ -299,7 +345,14 @@ KEY_WEIGHTS = np.array([0, 0.20, 0.36, 0.51, 0.67])
 
 def dot_lengths(keyed: np.ndarray, tick_ms: float,
                 wpm: float | None = None) -> tuple[np.ndarray, np.ndarray, float]:
-    """Fit locally consistent Morse timing, allowing changes between runs."""
+    return timing_fit(keyed, tick_ms, wpm)[:3]
+
+
+def timing_fit(keyed, tick_ms, wpm=None):
+    """Fit locally consistent Morse timing, allowing changes between runs.
+
+    Also return how irregular the timing is per run, from 0 to about 0.2.
+    """
     edges = np.flatnonzero(np.diff(keyed)) + 1
     # Ignore the two incomplete runs at the edges of the analysis window.
     lengths = np.diff(edges) * tick_ms
@@ -307,7 +360,7 @@ def dot_lengths(keyed: np.ndarray, tick_ms: float,
     marks = keyed[edges[:-1][valid]]
     centers = (edges[:-1][valid] + edges[1:][valid]) / 2
     if len(centers) < 3:
-        return centers[:0], centers[:0], 0.0
+        return centers[:0], centers[:0], 0.0, 0.2
 
     # Raised edges shorten a measured mark and lengthen the adjacent gap.
     durations = lengths[valid] + np.where(marks, 3.0, -3.0)
@@ -349,14 +402,21 @@ def dot_lengths(keyed: np.ndarray, tick_ms: float,
         cost[i] += np.minimum(previous, switch)
     # Prefer conventional keying unless the observed runs support a bias.
     weight = np.argmin(cost[-1].min(axis=1) + 0.085 * len(cost) * KEY_WEIGHTS ** 2)
+    irregularity = (cost[-1, weight].min() + 0.2 * np.sum(~valid)) / len(valid)
     path = cost[:, weight].argmin(axis=1)
     for i in range(len(path) - 1, 0, -1):
         if not changes[i, weight, path[i]]:
             path[i - 1] = path[i]
     if np.mean(fit[np.arange(len(path)), weight, path]) > 0.09:
         # Irregular noise bursts do not establish a reliable clock.
-        return centers[:0], centers[:0], 0.0
-    return centers, DOT_MS[path], float(KEY_WEIGHTS[weight])
+        return centers[:0], centers[:0], 0.0, irregularity
+    return centers, DOT_MS[path], float(KEY_WEIGHTS[weight]), irregularity
+
+
+# Hold the start of a transmission for up to this many receiver blocks, until
+# this many marks are complete.
+START_BLOCKS = 3
+START_MARKS = 7
 
 
 class KeyingTracker:
@@ -369,6 +429,7 @@ class KeyingTracker:
         self.history = np.empty(0, dtype=bool)
         self.lookahead = np.empty(0, dtype=bool)
         self.deferred = np.empty(0, dtype=bool)
+        self.started = False
         self.paired = False
         self.peak = 0.0
         self.noise = 0.0
@@ -390,11 +451,27 @@ class KeyingTracker:
             keyed = pair_masks[pair]
         else:
             keyed = self._threshold(samples, first, carrier, neighbors, separation)
+        keyed = self._despike(keyed)[first:]
+        if separation > 160:
+            # The threshold copes better with clutter and speed changes, the
+            # level tracker with fades. If the marks vary in strength, keep
+            # whichever result reads more like Morse.
+            tracked, fading = self._track(samples, first, carrier)
+            if fading:
+                tracked = self._despike(tracked)[first:]
+                if self._irregularity(tracked) < self._irregularity(keyed) - TRACK_MARGIN:
+                    keyed = tracked
+        return keyed, separation < CLOSE_PAIR_HZ
+
+    def _despike(self, keyed):
         # A short median filter removes spikes and dropouts. Keep it
         # shorter than the smallest valid dot or gap.
         radius = int(np.clip(130 / (self.wpm or 40), 2, 6))
-        votes = np.convolve(keyed, np.ones(2 * radius + 1), mode="same")
-        return votes[first:] > radius, separation < CLOSE_PAIR_HZ
+        return np.convolve(keyed, np.ones(2 * radius + 1), mode="same") > radius
+
+    def _irregularity(self, keyed):
+        keyed = np.concatenate((self.history, self.deferred, keyed))
+        return timing_fit(keyed, 1000 * self.step / self.rate, self.wpm)[3]
 
     def _threshold(self, samples, first, carrier, neighbors, separation):
         # Narrow the passband near a second station or in a noisy receiver.
@@ -430,6 +507,19 @@ class KeyingTracker:
         if separation > 160 and self.wpm and carrier.contrast_db > 12:
             self._recover_fades(samples, first, carrier, amplitude, keyed)
         return keyed
+
+    def _track(self, samples, first, carrier):
+        # Keep this filter short. If it could grow with the speed estimate, a
+        # bridged gap would slow the estimate and so bridge more gaps.
+        width_ms = float(np.clip(480 / (self.wpm or 24), 18, 26))
+        amplitude = np.abs(_baseband(samples, carrier.hz, self.rate, self.step, width_ms))
+        noise = self.noise * np.sqrt(128 / width_ms)
+        low = max(2.2 * noise, 0.03 * self.peak, 1e-4)
+        keyed = track_keying(amplitude, noise, low, max(1.3 * self.peak, 1.2 * low))
+        edges = np.flatnonzero(np.diff(np.r_[False, keyed, False])).reshape(-1, 2)
+        # Marks cut off by the ends of the window can look weak.
+        strengths = [amplitude[a:b].max() for a, b in edges if a > 0 and b < len(keyed)]
+        return keyed, len(strengths) > 1 and min(strengths) < FADED * max(strengths)
 
     def _recover_fades(self, samples, first, carrier, amplitude, keyed):
         """Recover weak runs that stay in phase with an isolated station."""
@@ -547,7 +637,7 @@ class KeyingTracker:
         shape, size = self._reject_continuous_tone(shape, size)
         if size == 0:
             return np.empty(0, dtype=np.float32)
-        initial = self.wpm is None and not len(self.deferred)
+        waited = len(self.deferred) // (count // self.step)
         if len(self.deferred):
             size += len(self.deferred)
             shape = np.concatenate((self.deferred, shape))
@@ -555,16 +645,20 @@ class KeyingTracker:
         keyed = np.concatenate((self.history, shape))
         tick_ms = 1000 * self.step / self.rate
         centers, dots, weight = dot_lengths(keyed, tick_ms, self.wpm)
-        if initial and len(dots) and shape[size + 6:].any():
-            # A string of heavy dots and a string of dashes at double the
-            # speed can be identical. Wait at most one more block for a
-            # distinguishing letter gap or mark before emitting the start.
+        if not self.started and detected and shape[size + 6:].any():
+            # The first few marks fit several speeds, and a wrong one garbles
+            # the first letters. While the sender continues, wait for enough
+            # marks to choose, including both dots and dashes.
             edges = np.flatnonzero(np.diff(keyed)) + 1
             marks = np.diff(edges)[keyed[edges[:-1]]] * tick_ms
-            if (len(marks) and marks.max() < 1.65 * marks.min()
-                    and (weight or marks.min() > 2.2 * np.median(dots))):
+            if (waited < START_BLOCKS and len(marks) < START_MARKS) or (
+                    waited < 1 and len(marks) and marks.max() < 1.65 * marks.min()):
                 self.deferred = shape[:size].copy()
+                if len(dots):
+                    # Fade recovery needs a rough speed in the meantime.
+                    self.wpm = float(1200 / np.median(dots))
                 return np.empty(0, dtype=np.float32)
+        self.started = self.started or len(dots) > 0
         offset = len(self.history)
         self.history = keyed[:offset + size][-3 * (count // self.step):].copy()
 

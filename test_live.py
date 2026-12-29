@@ -216,6 +216,24 @@ class LiveDecoderTests(unittest.TestCase):
         pitches = [p[1] for kind, p in events if kind == "frequency"]
         self.assertGreater(max(pitches) - min(pitches), 5)
 
+    def test_first_letters_use_the_right_speed(self):
+        # Two dots and a dash fit several speeds until more marks arrive.
+        audio = weighted_signal("IU2CD DE S53HD", speed=17, hz=1430, weight=0.2, seed=4)
+        self.assertEqual([r.text for r in self.decoder.transcribe(audio)], ["IU2CD DE S53HD"])
+
+    def test_deep_fades_keep_dashes_whole(self):
+        # The level swings by 20 dB, sometimes within a single dash.
+        text = "CQ CQ DE DK7RS DK7RS K"
+        clean = weighted_signal(text, speed=20, hz=930, weight=0, seed=8)
+        t = np.arange(len(clean)) / 8000
+        for rate in (0.7, 1.1, 1.6):
+            with self.subTest(rate=rate):
+                fade = 10 ** (-0.5 * (1 - np.cos(2 * np.pi * rate * t)))
+                noise = np.random.default_rng(2).normal(0, 0.004, len(clean))
+                audio = (clean * fade + noise).astype(np.float32)
+                rows = self.decoder.transcribe(audio)
+                self.assertEqual("".join(r.text for r in rows).replace(" ", ""), text.replace(" ", ""))
+
     def test_fast_repeated_dots_do_not_open_sideband_rows(self):
         audio, _ = generate_morse_sample(
             "HI 73 CQ 55", pitch=1447, speed=75, speed_deviation=True, drift=True,

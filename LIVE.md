@@ -70,6 +70,12 @@ closer pairs work, especially at moderate speeds. Tones less than 27 Hz
 apart share a detection region. Deep fades, very unequal levels, overlapping
 keying and irregular letter or word spaces can still cause errors.
 
+The first letters wait up to about one extra second, until there are enough marks
+to estimate the speed. When a signal fades, the receiver also follows its level
+and on/off state together, so a dash that sinks partway through stays one dash.
+It keeps that result only if the timing reads more like Morse than the simple
+threshold does.
+
 Many operators pause as long inside words as between them. The live window and
 `--multichannel` therefore adjust spaces afterwards, using common abbreviations,
 callsign patterns and signal reports (`cw_text.py`). For example, `D M3 SWD`
